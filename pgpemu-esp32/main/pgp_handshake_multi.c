@@ -4,6 +4,7 @@
 
 #include "pgp_handshake_multi.h"
 
+#include "alerts.h"
 #include "led_output.h"
 #include "log_tags.h"
 
@@ -25,6 +26,18 @@ void init_handshake_multi()
 int get_active_connections()
 {
     return active_connections;
+}
+
+int get_client_slot(uint16_t conn_id)
+{
+    for (int i = 0; i < MAX_CONNECTIONS; i++)
+    {
+        if (conn_id_map[i] == conn_id)
+        {
+            return i;
+        }
+    }
+    return -1;
 }
 
 client_state_t *get_client_state_entry(uint16_t conn_id)
@@ -114,6 +127,12 @@ void connection_start(uint16_t conn_id)
     entry->conn_id = conn_id;
     entry->connection_start = xTaskGetTickCount();
 
+    int slot = get_client_slot(conn_id);
+    if (slot >= 0)
+    {
+        alerts_local_connection(ALERT_ACC_LOCAL0 + slot, true);
+    }
+
     ESP_LOGI(HANDSHAKE_TAG, "conn_id=%d connected, active_connections=%d, handshake_duration=%d ms",
              conn_id, active_connections,
              pdTICKS_TO_MS(entry->connection_start - entry->handshake_start));
@@ -132,6 +151,28 @@ void connection_update(uint16_t conn_id)
 
 void connection_stop(uint16_t conn_id)
 {
+    client_state_t *entry = get_client_state_entry(conn_id);
+
+    // Only connections that finished the handshake were counted in
+    // connection_start(). Others (a failed handshake, or the settings web page,
+    // which never does the handshake) must not lower the count.
+    bool was_counted = entry && entry->connection_start != 0;
+    if (!was_counted)
+    {
+        ESP_LOGD(HANDSHAKE_TAG, "connection_stop: conn_id %d had no completed handshake", conn_id);
+        if (entry)
+        {
+            delete_client_state_entry(entry);
+        }
+        return;
+    }
+
+    int slot = get_client_slot(conn_id);
+    if (slot >= 0)
+    {
+        alerts_local_connection(ALERT_ACC_LOCAL0 + slot, false);
+    }
+
     active_connections--;
     if (active_connections < 0)
     {
@@ -143,13 +184,6 @@ void connection_stop(uint16_t conn_id)
     {
         // show blue as long as nobody is connected
         show_rgb_event(false, false, true, 0);
-    }
-
-    client_state_t *entry = get_client_state_entry(conn_id);
-    if (!entry)
-    {
-        ESP_LOGE(HANDSHAKE_TAG, "connection_stop: conn_id %d unknown", conn_id);
-        return;
     }
 
     entry->connection_end = xTaskGetTickCount();

@@ -2,7 +2,7 @@
 
 #include "esp_log.h"
 #include "esp_system.h"
-#include "esp32/rom/crc.h"
+#include "esp_rom_crc.h" // chip-independent (was esp32/rom/crc.h)
 #include "nvs_flash.h"
 #include "nvs.h"
 
@@ -91,6 +91,40 @@ void show_secrets_slots()
     }
 }
 
+bool get_secrets_slot_name(uint8_t id, char *name, size_t name_len)
+{
+    if (!name || name_len == 0 || !is_valid_secrets_id(id))
+    {
+        return false;
+    }
+    name[0] = 0;
+
+    char namespace[] = "pgpsecret_x";
+    namespace[strlen("pgpsecret_")] = '0' + id;
+
+    nvs_handle_t handle;
+    if (nvs_open(namespace, NVS_READONLY, &handle) != ESP_OK)
+    {
+        return false; // empty slot, nothing to log
+    }
+
+    // a slot counts as filled when it has a name and a mac, like show_secrets_slots()
+    char tmp_name[sizeof(PGP_CLONE_NAME)] = {0};
+    uint8_t tmp_mac[sizeof(PGP_MAC)] = {0};
+    size_t size = sizeof(tmp_name);
+    bool ok = nvs_get_str(handle, KEY_CLONE_NAME, tmp_name, &size) == ESP_OK;
+    size = sizeof(tmp_mac);
+    ok = ok && nvs_get_blob(handle, KEY_MAC, tmp_mac, &size) == ESP_OK;
+    nvs_close(handle);
+
+    if (ok)
+    {
+        strncpy(name, tmp_name, name_len - 1);
+        name[name_len - 1] = 0;
+    }
+    return ok;
+}
+
 bool delete_secrets_id(uint8_t id)
 {
     nvs_handle_t handle;
@@ -119,7 +153,9 @@ bool read_secrets_id(uint8_t id, char *name, uint8_t *mac, uint8_t *key, uint8_t
     bool all_ok = true;
 
     size_t size = sizeof(PGP_CLONE_NAME);
-    memset(PGP_CLONE_NAME, 0, size);
+    // clear the caller's buffer (this used to clear the global PGP_CLONE_NAME,
+    // so reading any slot wiped the running device's name)
+    memset(name, 0, size);
     err = nvs_get_str(handle, KEY_CLONE_NAME, name, &size);
     all_ok = all_ok && nvs_read_check(CONFIG_SECRETS_TAG, err, KEY_CLONE_NAME);
 
@@ -190,8 +226,8 @@ uint32_t get_secrets_crc32(uint8_t *mac, uint8_t *key, uint8_t *blob)
     // get CRC checksum for data in given slot
     // same settings as https://docs.python.org/3/library/binascii.html#binascii.crc32
     uint32_t crc = 0;
-    crc = crc32_le(crc, mac, sizeof(PGP_MAC));
-    crc = crc32_le(crc, key, sizeof(PGP_DEVICE_KEY));
-    crc = crc32_le(crc, blob, sizeof(PGP_BLOB));
+    crc = esp_rom_crc32_le(crc, mac, sizeof(PGP_MAC));
+    crc = esp_rom_crc32_le(crc, key, sizeof(PGP_DEVICE_KEY));
+    crc = esp_rom_crc32_le(crc, blob, sizeof(PGP_BLOB));
     return crc;
 }

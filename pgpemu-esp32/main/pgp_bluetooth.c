@@ -1,6 +1,8 @@
 #include <string.h>
 
+#include "sdkconfig.h"
 #include "esp_system.h"
+#include "esp_mac.h"
 #include "esp_log.h"
 #include "esp_bt.h"
 #include "esp_gap_ble_api.h"
@@ -13,6 +15,7 @@
 #include "pgp_gap.h"
 #include "pgp_gatts.h"
 #include "pgp_handshake_multi.h"
+#include "phone_names.h"
 #include "secrets.h"
 
 static const uint16_t ESP_APP_ID = 0x55;
@@ -24,16 +27,47 @@ uint8_t bt_mac[6];
 bool init_bluetooth()
 {
     init_handshake_multi();
-    
+
+#if CONFIG_IDF_TARGET_ESP32
+    // only the original ESP32 has Classic BT memory to give back;
+    // ESP32-S3/C3 are BLE-only chips
     ESP_ERROR_CHECK(esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT));
+#endif
 
     // set mac address for pgp clone device
     memcpy(bt_mac, PGP_MAC, 6);
     memcpy(mac, PGP_MAC, 6);
 
-    mac[5] -= 2; // TODO: check what happens if last byte is 0 or 1
+    // BT MAC = base MAC + 2 (ESP32, and ESP32-S3 with four universal MACs).
+    // Subtract 2 over all 6 bytes so a last byte of 0x00/0x01 borrows correctly.
+    for (int i = 5, borrow = 2; i >= 0 && borrow; i--)
+    {
+        int v = mac[i] - borrow;
+        borrow = (v < 0) ? 1 : 0;
+        mac[i] = (uint8_t)(v & 0xff);
+    }
 
-    esp_base_mac_addr_set(mac);
+    esp_err_t mac_ret = esp_base_mac_addr_set(mac);
+    if (mac_ret != ESP_OK)
+    {
+        ESP_LOGE(BT_TAG, "setting base mac failed: %s", esp_err_to_name(mac_ret));
+        return false;
+    }
+
+    // check that the radio will really use the cloned address
+    uint8_t radio_mac[6];
+    if (esp_read_mac(radio_mac, ESP_MAC_BT) == ESP_OK)
+    {
+        if (memcmp(radio_mac, bt_mac, 6) == 0)
+        {
+            ESP_LOGI(BT_TAG, "BT MAC matches the PGP clone address");
+        }
+        else
+        {
+            ESP_LOGE(BT_TAG, "BT MAC %02x:%02x:%02x:%02x:%02x:%02x does not match the PGP clone address!",
+                     radio_mac[0], radio_mac[1], radio_mac[2], radio_mac[3], radio_mac[4], radio_mac[5]);
+        }
+    }
 
     esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
     esp_err_t ret = esp_bt_controller_init(&bt_cfg);
@@ -84,6 +118,9 @@ bool init_bluetooth()
         ESP_LOGE(BT_TAG, "gatts app register error, error code = %x", ret);
         return false;
     }
+
+    // reads each phone's Bluetooth name for its row; not needed to work
+    phone_names_init();
 
     /* set the security iocap & auth_req & key size & init key response key parameters to the stack*/
     esp_ble_auth_req_t auth_req = ESP_LE_AUTH_BOND; // bonding with peer device after authentication

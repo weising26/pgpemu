@@ -1,4 +1,7 @@
+#include <stdbool.h>
+
 #include "esp_log.h"
+#include "sdkconfig.h"
 
 #include "pgp_gap.h"
 
@@ -19,21 +22,68 @@ static esp_ble_adv_params_t adv_params = {
     .adv_filter_policy = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY,
 };
 
-void advertise_if_needed()
+// Bluetooth links open right now, finished GO Plus handshake or not (a settings
+// page, a phone still pairing, a link Android opened by itself). Each takes one
+// of the CONFIG_BT_ACL_CONNECTIONS slots.
+static int open_links = 0;
+static volatile bool advertising = false;
+
+bool pgp_should_advertise()
 {
     int target_active_connections = get_setting_uint8(&settings.target_active_connections);
-    if (get_active_connections() < target_active_connections)
+    return get_active_connections() < target_active_connections &&
+           open_links < CONFIG_BT_ACL_CONNECTIONS;
+}
+
+void advertise_if_needed()
+{
+    if (pgp_should_advertise())
     {
         pgp_advertise();
     }
     else
     {
-        ESP_LOGI(BT_GAP_TAG, "not advertising again, %d connections reached", target_active_connections);
+        ESP_LOGI(BT_GAP_TAG, "not advertising again: %d phones (target %d), %d links open",
+                 get_active_connections(), get_setting_uint8(&settings.target_active_connections), open_links);
     }
+}
+
+void pgp_link_opened()
+{
+    // the controller stops advertising when a link opens: start it again
+    // while slots are free, so a link that never finishes the handshake
+    // doesn't hide the device from every other phone
+    advertising = false;
+    open_links++;
+    advertise_if_needed();
+}
+
+void pgp_link_closed()
+{
+    if (open_links > 0)
+    {
+        open_links--;
+    }
+    advertise_if_needed();
+}
+
+int pgp_open_links()
+{
+    return open_links;
+}
+
+bool pgp_is_advertising()
+{
+    return advertising;
 }
 
 void pgp_advertise()
 {
+    if (open_links >= CONFIG_BT_ACL_CONNECTIONS)
+    {
+        ESP_LOGW(BT_GAP_TAG, "not advertising: all %d Bluetooth links in use", CONFIG_BT_ACL_CONNECTIONS);
+        return;
+    }
     esp_ble_gap_start_advertising(&adv_params);
 }
 
@@ -68,6 +118,7 @@ void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *par
         }
         else
         {
+            advertising = true;
             ESP_LOGI(BT_GAP_TAG, "advertising start successful");
         }
         break;
@@ -78,6 +129,7 @@ void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *par
         }
         else
         {
+            advertising = false;
             ESP_LOGI(BT_GAP_TAG, "advertising stop successful");
         }
         break;

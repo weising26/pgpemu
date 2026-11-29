@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # deps: https://python-poetry.org/
 # run with: poetry run ./secrets_upload.py secrets.yaml /dev/ttyUSB0
+#   Windows: poetry run python secrets_upload.py secrets.yaml COM5
 
 import base64
 import binascii
@@ -120,12 +121,24 @@ def main():
 
     with serial.Serial(port=port, baudrate=115200, timeout=2) as ser:
         print("enter secrets mode")
-        ser.write(b"X")
-        while True:
-            line = ser.readline().strip()
-            print_line(line)
-            if line == b"!":
+        # Resend 'X' while nothing comes back: on USB Serial/JTAG boards
+        # (e.g. XIAO ESP32-S3) the chip may still be booting when the port opens.
+        entered = False
+        for _ in range(10):
+            ser.write(b"X")
+            while True:
+                line = ser.readline().strip()
+                if not line:
+                    break  # timeout -> send 'X' again
+                print_line(line)
+                if line == b"!":
+                    entered = True
+                    break
+            if entered:
                 break
+        if not entered:
+            print("device did not enter secrets mode; close any serial monitor and check the port")
+            sys.exit(1)
 
         print("listing current secrets:")
         ser.write(b"l")

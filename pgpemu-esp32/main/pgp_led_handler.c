@@ -6,9 +6,12 @@
 #include "esp_log.h"
 #include "esp_system.h"
 
+#include "alerts.h"
+#include "daily_stats.h"
 #include "led_output.h"
 #include "log_tags.h"
 #include "pgp_autobutton.h"
+#include "pgp_handshake_multi.h"
 #include "settings.h"
 
 static const int led_duration_ms = 200;
@@ -105,6 +108,12 @@ void handle_led_notify_from_app(esp_gatt_if_t gatts_if, uint16_t conn_id, const 
     const bool show_interactions = get_setting(&settings.led_interactions);
     bool press_button = false;
 
+    // alert hub account of this phone (-1 if the connection is unknown)
+    int slot = get_client_slot(conn_id);
+    int alert_account = slot >= 0 ? ALERT_ACC_LOCAL0 + slot : -1;
+    // problem patterns: also log the raw bytes, to check what the game sent
+    const int raw_len = 4 + 3 * number_of_patterns;
+
     if (count_off && !count_notoff)
     {
         ESP_LOGD(LEDHANDLER_TAG, "Turn LEDs off.");
@@ -114,33 +123,51 @@ void handle_led_notify_from_app(esp_gatt_if_t gatts_if, uint16_t conn_id, const 
         // only white
         ESP_LOGW(LEDHANDLER_TAG, "Can't spin Pokestop. Bag is full.");
         show_rgb_event(true, false, false, 3 * led_duration_ms);
+        ESP_LOG_BUFFER_HEX_LEVEL(LEDHANDLER_TAG, buffer, raw_len, ESP_LOG_WARN);
+        alerts_report_problem(alert_account, ALERT_BAG_FULL);
+        daily_stats_count(alert_account, STAT_BAG_FULL);
     }
     else if (count_red && count_off && count_red == count_notoff)
     {
         // blinking just red
         ESP_LOGW(LEDHANDLER_TAG, "Pokeballs are empty or Pokestop went out of range.");
         show_rgb_event(true, false, false, 1 * led_duration_ms);
+        ESP_LOG_BUFFER_HEX_LEVEL(LEDHANDLER_TAG, buffer, raw_len, ESP_LOG_WARN);
+        alerts_report_problem(alert_account, ALERT_NO_BALLS);
+        daily_stats_count(alert_account, STAT_NO_BALLS);
     }
     else if (count_red && !count_off && count_red == count_notoff)
     {
         // only red
         ESP_LOGW(LEDHANDLER_TAG, "Can't catch Pokemon. Box is full.");
         show_rgb_event(true, false, false, 3 * led_duration_ms);
+        ESP_LOG_BUFFER_HEX_LEVEL(LEDHANDLER_TAG, buffer, raw_len, ESP_LOG_WARN);
+        alerts_report_problem(alert_account, ALERT_BOX_FULL);
+        daily_stats_count(alert_account, STAT_BOX_FULL);
     }
     else if (count_green && count_green == count_notoff)
     {
         // blinking green
         ESP_LOGI(LEDHANDLER_TAG, "Pokemon in range!");
-        if (get_setting(&settings.autocatch))
+        if (get_setting(&settings.autocatch) && !get_setting(&settings.catch_new_only))
         {
             press_button = true;
+        }
+        else if (get_setting(&settings.autocatch))
+        {
+            ESP_LOGI(LEDHANDLER_TAG, "registered Pokemon, catch registered is off: no button press");
         }
     }
     else if (count_yellow && count_yellow == count_notoff)
     {
         // blinking yellow
         ESP_LOGI(LEDHANDLER_TAG, "New Pokemon in range!");
-        press_button = true;
+        // catch mode Off now also leaves new Pokemon alone (it used to catch them)
+        press_button = get_setting(&settings.autocatch) && !get_setting(&settings.catch_skip_new);
+        if (!press_button && get_setting(&settings.autocatch))
+        {
+            ESP_LOGI(LEDHANDLER_TAG, "new Pokemon, catch new is off: no button press");
+        }
     }
     else if (count_blue && count_blue == count_notoff)
     {
@@ -159,6 +186,8 @@ void handle_led_notify_from_app(esp_gatt_if_t gatts_if, uint16_t conn_id, const 
                 show_rgb_event(false, true, false, led_duration_ms); // green
             }
             ESP_LOGI(LEDHANDLER_TAG, "Caught Pokemon after %d ball shakes.", count_ballshake);
+            alerts_report_success(alert_account, ALERT_OK_CAUGHT);
+            daily_stats_count(alert_account, STAT_CAUGHT);
         }
         else if (count_red)
         {
@@ -166,6 +195,8 @@ void handle_led_notify_from_app(esp_gatt_if_t gatts_if, uint16_t conn_id, const 
                 show_rgb_event(true, false, true, led_duration_ms); // pink
             }
             ESP_LOGI(LEDHANDLER_TAG, "Pokemon fled after %d ball shakes.", count_ballshake);
+            alerts_report_success(alert_account, ALERT_OK_FLED);
+            daily_stats_count(alert_account, STAT_FLED);
         }
         else
         {
@@ -179,6 +210,8 @@ void handle_led_notify_from_app(esp_gatt_if_t gatts_if, uint16_t conn_id, const 
         }
         // blinking grb-grb...
         ESP_LOGI(LEDHANDLER_TAG, "Got items from Pokestop.");
+        alerts_report_success(alert_account, ALERT_OK_SPUN);
+        daily_stats_count(alert_account, STAT_SPUN);
     }
     else
     {

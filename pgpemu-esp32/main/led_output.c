@@ -6,6 +6,7 @@
 
 #include "led_output.h"
 
+#include "board_pins.h"
 #include "log_tags.h"
 #include "settings.h"
 
@@ -15,9 +16,11 @@ typedef struct
     int duration_ms;
 } LedEvent;
 
-static const int CONFIG_GPIO_OUTPUT_RED = GPIO_NUM_27;
-static const int CONFIG_GPIO_OUTPUT_GREEN = GPIO_NUM_26;
-static const int CONFIG_GPIO_OUTPUT_BLUE = GPIO_NUM_25;
+static const int CONFIG_GPIO_OUTPUT_RED = BOARD_GPIO_LED_RED;
+static const int CONFIG_GPIO_OUTPUT_GREEN = BOARD_GPIO_LED_GREEN;
+static const int CONFIG_GPIO_OUTPUT_BLUE = BOARD_GPIO_LED_BLUE;
+// optional single on-board LED (active-low) that is on whenever any colour is on
+static const int CONFIG_GPIO_OUTPUT_STATUS = BOARD_GPIO_LED_STATUS;
 
 static void leds_off();
 static void led_output_task(void *pvParameters);
@@ -31,7 +34,11 @@ void init_led_output()
     gpio_config_t io_conf = {};
     io_conf.intr_type = GPIO_INTR_DISABLE;
     io_conf.mode = GPIO_MODE_OUTPUT;
-    io_conf.pin_bit_mask = (1 << CONFIG_GPIO_OUTPUT_RED) | (1 << CONFIG_GPIO_OUTPUT_GREEN) | (1 << CONFIG_GPIO_OUTPUT_BLUE);
+    io_conf.pin_bit_mask = (1ULL << CONFIG_GPIO_OUTPUT_RED) | (1ULL << CONFIG_GPIO_OUTPUT_GREEN) | (1ULL << CONFIG_GPIO_OUTPUT_BLUE);
+    if (CONFIG_GPIO_OUTPUT_STATUS >= 0)
+    {
+        io_conf.pin_bit_mask |= (1ULL << CONFIG_GPIO_OUTPUT_STATUS);
+    }
     io_conf.pull_down_en = 0;
     io_conf.pull_up_en = 0;
     gpio_config(&io_conf);
@@ -60,12 +67,21 @@ void show_rgb_event(bool red, bool green, bool blue, int duration_ms)
     xQueueSend(led_queue, &led_event, 0);
 }
 
+static void set_status_led(int level)
+{
+    if (CONFIG_GPIO_OUTPUT_STATUS >= 0)
+    {
+        gpio_set_level(CONFIG_GPIO_OUTPUT_STATUS, level);
+    }
+}
+
 static void leds_off()
 {
     ESP_LOGD(LEDOUTPUT_TAG, "leds off");
     gpio_set_level(CONFIG_GPIO_OUTPUT_RED, 1);
     gpio_set_level(CONFIG_GPIO_OUTPUT_GREEN, 1);
     gpio_set_level(CONFIG_GPIO_OUTPUT_BLUE, 1);
+    set_status_led(1);
 }
 
 static void led_output_task(void *pvParameters)
@@ -81,6 +97,8 @@ static void led_output_task(void *pvParameters)
             gpio_set_level(CONFIG_GPIO_OUTPUT_RED, led_event.red);
             gpio_set_level(CONFIG_GPIO_OUTPUT_GREEN, led_event.green);
             gpio_set_level(CONFIG_GPIO_OUTPUT_BLUE, led_event.blue);
+            // active-low: on (0) if any colour is on
+            set_status_led(led_event.red & led_event.green & led_event.blue);
 
             if (led_event.duration_ms > 0)
             {

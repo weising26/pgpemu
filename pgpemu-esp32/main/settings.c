@@ -9,11 +9,20 @@ Settings settings = {
     .target_active_connections = 1,
     .autocatch = true,
     .autospin = true,
+    .catch_new_only = false,
+    .catch_skip_new = false,
     .powerbank_ping = false,
     .use_button = false,
     .use_led = false,
     .led_interactions = true,
     .verbose = true,
+    .alert_vibrate = true,
+    .alert_repeat_min = 5,
+    .alert_nonstop = true,
+    .alert_catch_buzz = true,
+    .alert_disconnect_buzz = true,
+    .alert_screen_timeout = 3, // 30 s
+    .alert_names = {{0}},
 };
 
 void init_settings()

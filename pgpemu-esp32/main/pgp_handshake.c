@@ -12,6 +12,7 @@
 #include "pgp_gap.h"
 #include "pgp_gatts.h"
 #include "pgp_handshake_multi.h"
+#include "phone_names.h"
 
 // disable using random values for the keys and nonces for debugging
 static const bool use_debug_buffer_values = false;
@@ -205,6 +206,7 @@ void handle_pgp_handshake_second(esp_gatt_if_t gatts_if,
 
         client_state->cert_state = 6;
         connection_start(conn_id);
+        phone_names_fetch(conn_id);
         advertise_if_needed();
         break;
     }
@@ -267,6 +269,7 @@ void handle_pgp_handshake_second(esp_gatt_if_t gatts_if,
 
             client_state->cert_state = 6;
             connection_update(conn_id);
+            phone_names_fetch(conn_id);
         }
         break;
     }

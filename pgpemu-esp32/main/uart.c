@@ -1,14 +1,28 @@
+#include <stdio.h>
 #include <string.h>
 
+#include "sdkconfig.h"
 #include "driver/uart.h"
 #include "esp_log.h"
 #include "mbedtls/base64.h"
 
+// Where the serial menu lives: the console's USB Serial/JTAG port (ESP32-S3,
+// ESP32-C3 USB-C boards like the XIAO ESP32-S3) or UART0 (classic ESP32).
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+#include "driver/usb_serial_jtag.h"
+#define PGP_SERIAL_USB_JTAG 1
+#else
+#define PGP_SERIAL_USB_JTAG 0
+#endif
+
 #include "uart.h"
 
+#include "alerts.h"
 #include "config_secrets.h"
 #include "config_storage.h"
+#include "daily_stats.h"
 #include "log_tags.h"
+#include "oled.h"
 #include "pgp_gap.h"
 #include "pgp_gatts.h"
 #include "pgp_handshake_multi.h"
@@ -16,10 +30,12 @@
 #include "settings.h"
 #include "stats.h"
 
-static const uart_port_t EX_UART_NUM = UART_NUM_0;
 static const int BUF_SIZE = 1024;
+#if !PGP_SERIAL_USB_JTAG
+static const uart_port_t EX_UART_NUM = UART_NUM_0;
 static const int RD_BUF_SIZE = BUF_SIZE;
 static QueueHandle_t uart0_queue;
+#endif
 
 // scratchpad for reading/writing to nvs
 static char tmp_clone_name[sizeof(PGP_CLONE_NAME)];
@@ -27,12 +43,65 @@ static uint8_t tmp_mac[sizeof(PGP_MAC)];
 static uint8_t tmp_device_key[sizeof(PGP_DEVICE_KEY)];
 static uint8_t tmp_blob[sizeof(PGP_BLOB)];
 
+#if !PGP_SERIAL_USB_JTAG
 static void uart_event_task(void *pvParameters);
+#endif
+static void handle_command(uint8_t cmd);
 static void uart_secrets_handler();
 static void uart_target_connections_handler();
 static bool decode_to_buf(char targetType, uint8_t *inBuf, int inBytes);
 static void uart_restart_command();
 
+// read up to len bytes from the serial menu port
+static int serial_read(uint8_t *buf, uint32_t len, TickType_t ticks_to_wait)
+{
+#if PGP_SERIAL_USB_JTAG
+    return usb_serial_jtag_read_bytes(buf, len, ticks_to_wait);
+#else
+    return uart_read_bytes(EX_UART_NUM, buf, len, ticks_to_wait);
+#endif
+}
+
+// write raw bytes to the serial menu port
+static void serial_write(const char *data, size_t len)
+{
+#if PGP_SERIAL_USB_JTAG
+    // Go through stdout, the same path the log uses, so markers like "!" are
+    // never interleaved with log lines that are being written at that moment.
+    fwrite(data, 1, len, stdout);
+    fflush(stdout);
+#else
+    uart_write_bytes(EX_UART_NUM, data, len);
+#endif
+}
+
+#if PGP_SERIAL_USB_JTAG
+static void usb_serial_task(void *pvParameters)
+{
+    uint8_t cmd;
+    for (;;)
+    {
+        // one byte at a time, so commands typed or sent quickly are not lost
+        if (serial_read(&cmd, 1, portMAX_DELAY) == 1)
+        {
+            handle_command(cmd);
+        }
+    }
+    vTaskDelete(NULL);
+}
+
+void init_uart()
+{
+    // Only the receive side goes through the driver; output keeps using the
+    // console (stdout), see serial_write(). The RX buffer holds a whole
+    // base64 blob line from secrets_upload.py.
+    usb_serial_jtag_driver_config_t usb_config = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
+    usb_config.rx_buffer_size = BUF_SIZE;
+    ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&usb_config));
+
+    xTaskCreate(usb_serial_task, "usb_serial_task", 4096, NULL, 12, NULL);
+}
+#else
 void init_uart()
 {
     /* Configure parameters of an UART driver,
@@ -56,7 +125,9 @@ void init_uart()
     // Create a task to handler UART event from ISR
     xTaskCreate(uart_event_task, "uart_event_task", 4096, NULL, 12, NULL);
 }
+#endif
 
+#if !PGP_SERIAL_USB_JTAG
 static void uart_event_task(void *pvParameters)
 {
     uart_event_t event;
@@ -80,159 +151,7 @@ static void uart_event_task(void *pvParameters)
                 ESP_LOGD(UART_TAG, "[UART DATA]: %d bytes", event.size);
                 uart_read_bytes(EX_UART_NUM, dtmp, event.size, portMAX_DELAY);
 
-                if (dtmp[0] == 't')
-                {
-                    // show connection status
-                    dump_client_connection_times();
-                }
-                else if (dtmp[0] == 'C')
-                {
-                    // show full client details
-                    dump_client_states();
-                }
-                else if (dtmp[0] == 's')
-                {
-                    // toggle autospin
-                    if (!toggle_setting(&settings.autospin))
-                    {
-                        ESP_LOGE(UART_TAG, "failed!");
-                    }
-                    ESP_LOGI(UART_TAG, "autospin %s", get_setting(&settings.autospin) ? "on" : "off");
-                }
-                else if (dtmp[0] == 'c')
-                {
-                    // toggle autocatch
-                    if (!toggle_setting(&settings.autocatch))
-                    {
-                        ESP_LOGE(UART_TAG, "failed!");
-                    }
-                    ESP_LOGI(UART_TAG, "autocatch %s", get_setting(&settings.autocatch) ? "on" : "off");
-                }
-                else if (dtmp[0] == 'p')
-                {
-                    // toggle ping
-                    if (!toggle_setting(&settings.powerbank_ping))
-                    {
-                        ESP_LOGE(UART_TAG, "failed!");
-                    }
-                    ESP_LOGI(UART_TAG, "powerbank ping %s", get_setting(&settings.powerbank_ping) ? "on" : "off");
-                }
-                else if (dtmp[0] == 'i')
-                {
-                    // toggle show led interactions
-                    if (!toggle_setting(&settings.led_interactions))
-                    {
-                        ESP_LOGE(UART_TAG, "failed!");
-                    }
-                    ESP_LOGI(UART_TAG, "show led interactions %s", get_setting(&settings.led_interactions) ? "on" : "off");
-                }
-                else if (dtmp[0] == 'B')
-                {
-                    // toggle input button
-                    if (!toggle_setting(&settings.use_button))
-                    {
-                        ESP_LOGE(UART_TAG, "failed!");
-                    }
-                    ESP_LOGI(UART_TAG, "input button %s", get_setting(&settings.use_button) ? "available" : "not available");
-                }
-                else if (dtmp[0] == 'O')
-                {
-                    // toggle output led
-                    if (!toggle_setting(&settings.use_led))
-                    {
-                        ESP_LOGE(UART_TAG, "failed!");
-                    }
-                    ESP_LOGI(UART_TAG, "output led %s", get_setting(&settings.use_led) ? "available" : "not available");
-                }
-                else if (dtmp[0] == 'l')
-                {
-                    // toggle verbose logging
-                    if (!toggle_setting(&settings.verbose))
-                    {
-                        ESP_LOGE(UART_TAG, "failed!");
-                    }
-                    bool new_state = get_setting(&settings.verbose);
-                    if (new_state)
-                    {
-                        log_levels_max();
-                    }
-                    else
-                    {
-                        log_levels_min();
-                    }
-                    ESP_LOGI(UART_TAG, "verbose %s", new_state ? "on" : "off");
-                }
-                else if (dtmp[0] == 'A')
-                {
-                    ESP_LOGI(UART_TAG, "starting advertising");
-                    pgp_advertise();
-                }
-                else if (dtmp[0] == 'a')
-                {
-                    ESP_LOGI(UART_TAG, "stopping advertising");
-                    pgp_advertise_stop();
-                }
-                else if (dtmp[0] == 'S')
-                {
-                    ESP_LOGI(UART_TAG, "saving configuration to nvs");
-                    bool ok = write_config_storage();
-                    if (ok)
-                    {
-                        ESP_LOGI(UART_TAG, "success!");
-                    }
-                }
-                else if (dtmp[0] == 'r')
-                {
-                    ESP_LOGI(UART_TAG, "runtime: %d min", stats_get_runtime());
-                }
-                else if (dtmp[0] == 'R')
-                {
-                    // restart esp32
-                    uart_restart_command();
-                }
-                else if (dtmp[0] == 'T')
-                {
-                    // show task list
-                    char buf[1024]; // "min. 40 bytes per task"
-                    vTaskList(buf);
-
-                    ESP_LOGI(UART_TAG, "Task List:\nTask Name\tStatus\tPrio\tHWM\tTask\tAffinity\n%s", buf);
-                    ESP_LOGI(UART_TAG, "Heap free: %d bytes", esp_get_free_heap_size());
-                }
-                else if (dtmp[0] == 'X')
-                {
-                    // enter secrets mode
-                    uart_secrets_handler();
-                }
-                else if (dtmp[0] == 'm')
-                {
-                    uart_target_connections_handler();
-                }
-                else if (dtmp[0] == 'h' || dtmp[0] == '?')
-                {
-                    ESP_LOGI(UART_TAG, "Device: %s", PGP_CLONE_NAME);
-                    ESP_LOGI(UART_TAG, "User Settings (lost on restart unless saved):");
-                    ESP_LOGI(UART_TAG, "- s - toggle PGP autospin");
-                    ESP_LOGI(UART_TAG, "- c - toggle PGP autocatch");
-                    ESP_LOGI(UART_TAG, "- p - toggle powerbank ping");
-                    ESP_LOGI(UART_TAG, "- i - toggle showing autospin/catch actions on LED");
-                    ESP_LOGI(UART_TAG, "- l - toggle verbose logging");
-                    ESP_LOGI(UART_TAG, "- m... - set maximum client connections (eg. 3 clients max. with 'm3', up to %d)", CONFIG_BT_ACL_CONNECTIONS);
-                    ESP_LOGI(UART_TAG, "- S - save user settings permanently");
-                    ESP_LOGI(UART_TAG, "Hardware Settings (only read at boot time, use 'S' to save):");
-                    ESP_LOGI(UART_TAG, "- B - toggle input button available");
-                    ESP_LOGI(UART_TAG, "- O - toggle output RGB LED available");
-                    ESP_LOGI(UART_TAG, "Commands:");
-                    ESP_LOGI(UART_TAG, "- h,? - help");
-                    ESP_LOGI(UART_TAG, "- X... - edit secrets mode (select eg. slot 2 with 'X2!')");
-                    ESP_LOGI(UART_TAG, "- A - start BT advertising");
-                    ESP_LOGI(UART_TAG, "- a - stop BT advertising");
-                    ESP_LOGI(UART_TAG, "- t - show BT connection times");
-                    ESP_LOGI(UART_TAG, "- C - show BT client states");
-                    ESP_LOGI(UART_TAG, "- r - show runtime counter");
-                    ESP_LOGI(UART_TAG, "- T - show FreeRTOS task list");
-                    ESP_LOGI(UART_TAG, "- R - restart");
-                }
+                handle_command(dtmp[0]);
 
                 break;
             // Event of HW FIFO overflow detected
@@ -276,6 +195,210 @@ static void uart_event_task(void *pvParameters)
     dtmp = NULL;
     vTaskDelete(NULL);
 }
+#endif
+
+// one-character commands of the serial menu
+static void handle_command(uint8_t cmd)
+{
+    if (cmd == 't')
+    {
+        // show connection status
+        dump_client_connection_times();
+    }
+    else if (cmd == 'C')
+    {
+        // show full client details
+        dump_client_states();
+    }
+    else if (cmd == 's')
+    {
+        // toggle autospin
+        if (!toggle_setting(&settings.autospin))
+        {
+            ESP_LOGE(UART_TAG, "failed!");
+        }
+        ESP_LOGI(UART_TAG, "autospin %s", get_setting(&settings.autospin) ? "on" : "off");
+    }
+    else if (cmd == 'c')
+    {
+        // toggle autocatch
+        if (!toggle_setting(&settings.autocatch))
+        {
+            ESP_LOGE(UART_TAG, "failed!");
+        }
+        ESP_LOGI(UART_TAG, "autocatch %s", get_setting(&settings.autocatch) ? "on" : "off");
+    }
+    else if (cmd == 'p')
+    {
+        // toggle ping
+        if (!toggle_setting(&settings.powerbank_ping))
+        {
+            ESP_LOGE(UART_TAG, "failed!");
+        }
+        ESP_LOGI(UART_TAG, "powerbank ping %s", get_setting(&settings.powerbank_ping) ? "on" : "off");
+    }
+    else if (cmd == 'i')
+    {
+        // toggle show led interactions
+        if (!toggle_setting(&settings.led_interactions))
+        {
+            ESP_LOGE(UART_TAG, "failed!");
+        }
+        ESP_LOGI(UART_TAG, "show led interactions %s", get_setting(&settings.led_interactions) ? "on" : "off");
+    }
+    else if (cmd == 'B')
+    {
+        // toggle input button
+        if (!toggle_setting(&settings.use_button))
+        {
+            ESP_LOGE(UART_TAG, "failed!");
+        }
+        ESP_LOGI(UART_TAG, "input button %s", get_setting(&settings.use_button) ? "available" : "not available");
+    }
+    else if (cmd == 'O')
+    {
+        // toggle output led
+        if (!toggle_setting(&settings.use_led))
+        {
+            ESP_LOGE(UART_TAG, "failed!");
+        }
+        ESP_LOGI(UART_TAG, "output led %s", get_setting(&settings.use_led) ? "available" : "not available");
+    }
+    else if (cmd == 'l')
+    {
+        // toggle verbose logging
+        if (!toggle_setting(&settings.verbose))
+        {
+            ESP_LOGE(UART_TAG, "failed!");
+        }
+        bool new_state = get_setting(&settings.verbose);
+        if (new_state)
+        {
+            log_levels_max();
+        }
+        else
+        {
+            log_levels_min();
+        }
+        ESP_LOGI(UART_TAG, "verbose %s", new_state ? "on" : "off");
+    }
+    else if (cmd == 'A')
+    {
+        ESP_LOGI(UART_TAG, "starting advertising");
+        pgp_advertise();
+    }
+    else if (cmd == 'a')
+    {
+        ESP_LOGI(UART_TAG, "stopping advertising");
+        pgp_advertise_stop();
+    }
+    else if (cmd == 'S')
+    {
+        ESP_LOGI(UART_TAG, "saving configuration to nvs");
+        bool ok = write_config_storage();
+        if (ok)
+        {
+            ESP_LOGI(UART_TAG, "success!");
+        }
+    }
+    else if (cmd == 'r')
+    {
+        ESP_LOGI(UART_TAG, "runtime: %d min", stats_get_runtime());
+    }
+    else if (cmd == 'R')
+    {
+        // restart esp32
+        uart_restart_command();
+    }
+    else if (cmd == 'T')
+    {
+        // show task list
+        char buf[1024]; // "min. 40 bytes per task"
+        vTaskList(buf);
+
+        ESP_LOGI(UART_TAG, "Task List:\nTask Name\tStatus\tPrio\tHWM\tTask\tAffinity\n%s", buf);
+        ESP_LOGI(UART_TAG, "Heap free: %d bytes", esp_get_free_heap_size());
+    }
+    else if (cmd == 'z')
+    {
+        // simulate problems on the Plus+ rows (again to clear them)
+        alerts_test_toggle();
+    }
+    else if (cmd == 'k')
+    {
+        alerts_ack_all();
+    }
+    else if (cmd == 'v')
+    {
+        // play each buzz once, to feel the difference
+        alerts_buzz_demo();
+    }
+    else if (cmd == 'j')
+    {
+        // Plus+ 1 drops out of the game once (disconnect alert test)
+        alerts_test_disconnect();
+    }
+    else if (cmd == 'o')
+    {
+        alerts_wake();
+        // switch the screen size 128x32 / 128x64 (saved)
+        oled_toggle_height();
+    }
+    else if (cmd == 'd')
+    {
+        alerts_wake();
+        oled_selftest();
+    }
+    else if (cmd == 'y')
+    {
+        // today's daily stats per account
+        static char stats_buf[320];
+        daily_stats_describe(stats_buf, sizeof(stats_buf), 0);
+        ESP_LOGI(UART_TAG, "Daily stats (index,caught,fled,spun,box_full,no_balls,bag_full):\n%s", stats_buf);
+    }
+    else if (cmd == 'X')
+    {
+        // enter secrets mode
+        uart_secrets_handler();
+    }
+    else if (cmd == 'm')
+    {
+        uart_target_connections_handler();
+    }
+    else if (cmd == 'h' || cmd == '?')
+    {
+        ESP_LOGI(UART_TAG, "Device: %s", PGP_CLONE_NAME);
+        ESP_LOGI(UART_TAG, "User Settings (lost on restart unless saved):");
+        ESP_LOGI(UART_TAG, "- s - toggle PGP autospin");
+        ESP_LOGI(UART_TAG, "- c - toggle PGP autocatch");
+        ESP_LOGI(UART_TAG, "- p - toggle powerbank ping");
+        ESP_LOGI(UART_TAG, "- i - toggle showing autospin/catch actions on LED");
+        ESP_LOGI(UART_TAG, "- l - toggle verbose logging");
+        ESP_LOGI(UART_TAG, "- m... - set maximum client connections (eg. 3 clients max. with 'm3', up to %d)", CONFIG_BT_ACL_CONNECTIONS);
+        ESP_LOGI(UART_TAG, "- S - save user settings permanently");
+        ESP_LOGI(UART_TAG, "Hardware Settings (only read at boot time, use 'S' to save):");
+        ESP_LOGI(UART_TAG, "- B - toggle input button available");
+        ESP_LOGI(UART_TAG, "- O - toggle output RGB LED available");
+        ESP_LOGI(UART_TAG, "Commands:");
+        ESP_LOGI(UART_TAG, "- h,? - help");
+        ESP_LOGI(UART_TAG, "- X... - edit secrets mode (select eg. slot 2 with 'X2!')");
+        ESP_LOGI(UART_TAG, "- A - start BT advertising");
+        ESP_LOGI(UART_TAG, "- a - stop BT advertising");
+        ESP_LOGI(UART_TAG, "- t - show BT connection times");
+        ESP_LOGI(UART_TAG, "- C - show BT client states");
+        ESP_LOGI(UART_TAG, "- r - show runtime counter");
+        ESP_LOGI(UART_TAG, "- T - show FreeRTOS task list");
+        ESP_LOGI(UART_TAG, "- R - restart");
+        ESP_LOGI(UART_TAG, "Alert hub:");
+        ESP_LOGI(UART_TAG, "- z - simulate problems on the Plus+ rows (again to clear)");
+        ESP_LOGI(UART_TAG, "- k - acknowledge alerts (same as the BOOT button)");
+        ESP_LOGI(UART_TAG, "- v - play each buzz once: storage full, out of balls, item bag full, catch, disconnected");
+        ESP_LOGI(UART_TAG, "- j - make Plus+ 1 drop out of the game once (disconnect alert test)");
+        ESP_LOGI(UART_TAG, "- d - screen self-test (all pixels on for 2 s)");
+        ESP_LOGI(UART_TAG, "- o - switch screen size 128x32 / 128x64 (saved)");
+        ESP_LOGI(UART_TAG, "- y - show today's daily stats");
+    }
+}
 
 static void uart_secrets_handler()
 {
@@ -285,7 +408,7 @@ static void uart_secrets_handler()
     int pos = 0;
 
     // our signal that we're ready
-    uart_write_bytes(EX_UART_NUM, "\n!\n", 3);
+    serial_write("\n!\n", 3);
     fflush(stdout);
 
     // secrets slot id
@@ -299,7 +422,7 @@ static void uart_secrets_handler()
     while (running)
     {
         // read one byte at a time to the current buffer position
-        int size = uart_read_bytes(EX_UART_NUM, buf + pos, 1, 10000 / portTICK_PERIOD_MS);
+        int size = serial_read(buf + pos, 1, 10000 / portTICK_PERIOD_MS);
         if (size != 1)
         {
             // timeout, leave secrets mode
@@ -511,7 +634,7 @@ static void uart_secrets_handler()
     }
 
     // our signal that we're done
-    uart_write_bytes(EX_UART_NUM, "\nX\n", 3);
+    serial_write("\nX\n", 3);
     fflush(stdout);
 }
 
@@ -574,7 +697,7 @@ static void uart_restart_command()
 static void uart_target_connections_handler()
 {
     uint8_t buf;
-    int size = uart_read_bytes(EX_UART_NUM, &buf, 1, 10000 / portTICK_PERIOD_MS);
+    int size = serial_read(&buf, 1, 10000 / portTICK_PERIOD_MS);
     if (size != 1)
     {
         // timeout

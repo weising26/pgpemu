@@ -1,0 +1,17 @@
+# Seeed XIAO ESP32-S3 (and XIAO ESP32-S3 Sense).
+
+# 8 MB flash on the XIAO ESP32-S3.
+CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
+
+# The USB-C port is the chip's USB Serial/JTAG peripheral, not UART0.
+# Logs, the serial menu and secrets_upload.py all go through it.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+
+# pgpemu uses the legacy (BLE 4.2) advertising API. On the S3 these are off
+# by default in favour of the BLE 5.0 extended API, which pgpemu does not use.
+CONFIG_BT_BLE_42_FEATURES_SUPPORTED=y
+# CONFIG_BT_BLE_50_FEATURES_SUPPORTED is not set
+
+# Four universal MACs: BT address = base MAC + 2, the same as on the ESP32.
+# pgp_bluetooth.c relies on this to put the cloned address on the radio.
+CONFIG_ESP32S3_UNIVERSAL_MAC_ADDRESSES_FOUR=y

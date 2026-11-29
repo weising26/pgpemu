@@ -1,6 +1,7 @@
 #include "esp_system.h"
 #include "esp_log.h"
 
+#include "alerts.h"
 #include "button_input.h"
 #include "config_secrets.h"
 #include "config_storage.h"
@@ -85,6 +86,8 @@ void app_main()
     {
         // release mutex
         settings_ready();
+        // the alert hub works without own secrets too (Plus+ inputs, screen, motor)
+        alerts_init();
         ESP_LOGE(PGPEMU_TAG, "NO PGP SECRETS AVAILABLE IN SLOT %d! Set them using secrets_upload.py or chose another using the 'X' menu!", settings.chosen_device);
         return;
     }
@@ -115,6 +118,9 @@ void app_main()
 
     // make settings available
     settings_ready();
+
+    // alert hub: Plus+ inputs, OLED, vibration (needs the settings mutex released)
+    alerts_init();
 
     // show green for 1 s
     show_rgb_event(false, true, false, 1000);

@@ -13,10 +13,12 @@
 
 #include "log_tags.h"
 #include "pgp_gap.h"
+#include "phone_names.h"
 #include "pgp_gatts_debug.h"
 #include "pgp_handshake.h"
 #include "pgp_handshake_multi.h"
 #include "pgp_led_handler.h"
+#include "pgp_settings_service.h"
 #include "secrets.h"
 #include "settings.h"
 
@@ -34,6 +36,8 @@ static const uint8_t BATTERY_INST_ID = 0;
 static const uint8_t LED_BUTTON_INST_ID = 1;
 static const uint8_t CERT_INST_ID = 2;
 #endif
+// phone settings page service, created last so the PGP services keep their handles
+static const uint8_t SETTINGS_INST_ID = 3;
 
 /* The max length of characteristic value. When the gatt client write or prepare write,
  *  the data length must be less than MAX_VALUE_LENGTH.
@@ -270,9 +274,15 @@ void gatts_profile_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts
         {
             ESP_LOGE(BT_GATTS_TAG, "create attr table for cert  failed, error code = %x", create_attr_ret);
         }
+
+        pgp_settings_create_attr_tab(gatts_if, SETTINGS_INST_ID);
     }
     break;
     case ESP_GATTS_READ_EVT:
+        if (pgp_settings_handle_read(gatts_if, param))
+        {
+            break;
+        }
         ESP_LOGI(BT_GATTS_TAG, "ESP_GATTS_READ_EVT: %s, conn_id=%d",
                  char_name_from_handle(param->read.handle), param->read.conn_id);
         if (pgp_get_handshake_state(param->read.conn_id) == 1)
@@ -288,6 +298,10 @@ void gatts_profile_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts
         }
         break;
     case ESP_GATTS_WRITE_EVT:
+        if (pgp_settings_handle_write(gatts_if, param))
+        {
+            break;
+        }
         ESP_LOGI(BT_GATTS_TAG, "ESP_GATTS_WRITE_EVT: %s, conn_id=%d",
                  char_name_from_handle(param->write.handle), param->write.conn_id);
         if (!param->write.is_prep)
@@ -398,17 +412,25 @@ void gatts_profile_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts
         esp_ble_gap_update_conn_params(&conn_params);
 
         esp_ble_set_encryption(param->connect.remote_bda, ESP_BLE_SEC_ENCRYPT_MITM);
+
+        phone_names_link_opened(param->connect.conn_id, param->connect.remote_bda, param->connect.ble_addr_type);
+        pgp_link_opened();
         break;
     case ESP_GATTS_DISCONNECT_EVT:
         pgp_handshake_disconnect(param->disconnect.conn_id);
+        phone_names_link_closed(param->disconnect.conn_id);
 
         ESP_LOGW(BT_GATTS_TAG, "ESP_GATTS_DISCONNECT_EVT, reason=%d, active_connections=%d",
                  param->disconnect.reason, get_active_connections());
 
-        advertise_if_needed();
+        pgp_link_closed();
         break;
     case ESP_GATTS_CREAT_ATTR_TAB_EVT:
     {
+        if (pgp_settings_handle_attr_tab(param))
+        {
+            break;
+        }
         if (param->add_attr_tab.status != ESP_GATT_OK)
         {
             ESP_LOGE(BT_GATTS_TAG, "create attribute table failed, error code=0x%x", param->add_attr_tab.status);

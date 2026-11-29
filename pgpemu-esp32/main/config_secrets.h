@@ -2,10 +2,14 @@
 #define CONFIG_SECRETS_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 // print to log
 void show_secrets_slots();
+
+// get the name of a filled slot (no keys). false if the slot is empty.
+bool get_secrets_slot_name(uint8_t id, char *name, size_t name_len);
 
 // delete slot data
 bool delete_secrets_id(uint8_t id);

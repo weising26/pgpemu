@@ -35,6 +35,9 @@ void init_handshake_multi();
 
 int get_active_connections();
 
+// slot 0..CONFIG_BT_ACL_CONNECTIONS-1 of a connection, -1 if unknown
+int get_client_slot(uint16_t conn_id);
+
 // returns NULL when conn_id unknown
 client_state_t *get_client_state_entry(uint16_t conn_id);
 // returns NULL only if conn_id unknown and max connections reached

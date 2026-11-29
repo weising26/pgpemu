@@ -1,15 +1,28 @@
-# Override some defaults so BT stack is enabled
-# in this example
+# Settings shared by every chip target. Target-specific settings live in
+# sdkconfig.defaults.<target> (for example sdkconfig.defaults.esp32s3).
+# After changing the target run: idf.py set-target <target>
 
 #
-# BT config
+# Bluetooth: Bluedroid, BLE peripheral (GATT server) only
 #
 CONFIG_BT_ENABLED=y
+CONFIG_BT_BLUEDROID_ENABLED=y
+CONFIG_BT_BLE_ENABLED=y
 CONFIG_BT_GATTS_ENABLE=y
+CONFIG_BT_GATTC_ENABLE=y
+CONFIG_BT_BLE_SMP_ENABLE=y
+CONFIG_BT_ACL_CONNECTIONS=6
+CONFIG_BT_STACK_NO_LOG=y
 
 #
-# ESP32-specific config
+# FreeRTOS: needed by the 'T' (task list) serial command
 #
-CONFIG_ESP32_ENABLE_STACK_BT=y
-# CONFIG_ESP32_ENABLE_STACK_NONE is not set
-CONFIG_MEMMAP_BT=y
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y
+CONFIG_FREERTOS_USE_STATS_FORMATTING_FUNCTIONS=y
+
+#
+# Partition table
+#
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+CONFIG_BT_CTRL_BLE_MAX_ACT=8

@@ -6,13 +6,15 @@
 
 #include "button_input.h"
 
+#include "alerts.h"
+#include "board_pins.h"
 #include "pgp_handshake_multi.h"
 #include "pgp_gap.h"
 #include "led_output.h"
 #include "log_tags.h"
 #include "settings.h"
 
-static const int CONFIG_GPIO_INPUT_BUTTON0 = GPIO_NUM_14;
+static const int CONFIG_GPIO_INPUT_BUTTON0 = BOARD_GPIO_BUTTON;
 
 static void button_input_task(void *pvParameters);
 static QueueHandle_t button_input_queue;
@@ -33,7 +35,7 @@ void init_button_input()
     // interrupt of rising edge
     io_conf.intr_type = GPIO_INTR_NEGEDGE;
     // bit mask of the pins
-    io_conf.pin_bit_mask = (1 << CONFIG_GPIO_INPUT_BUTTON0);
+    io_conf.pin_bit_mask = (1ULL << CONFIG_GPIO_INPUT_BUTTON0);
     io_conf.mode = GPIO_MODE_INPUT;
     io_conf.pull_up_en = 1;
     gpio_config(&io_conf);
@@ -70,18 +72,31 @@ static void button_input_task(void *pvParameters)
             ESP_LOGD(BUTTON_INPUT_TAG, "button0 pressed");
             show_rgb_event(true, true, true, 200);
 
-            int target_active_connections = get_setting_uint8(&settings.target_active_connections);
-            int active_connections = get_active_connections();
-            if (active_connections < target_active_connections)
+            // a sleeping screen: the first press only wakes it
+            if (alerts_wake())
             {
-                // target connections not reached, so we should be advertising currently
+                ESP_LOGI(BUTTON_INPUT_TAG, "button -> screen on");
+                continue;
+            }
+
+            // with open alerts the button means "OK, seen it"
+            if (alerts_has_unacked())
+            {
+                ESP_LOGI(BUTTON_INPUT_TAG, "button -> acknowledge alerts");
+                alerts_ack_all();
+                continue;
+            }
+
+            // otherwise the button switches advertising off / on
+            if (pgp_is_advertising())
+            {
                 ESP_LOGI(BUTTON_INPUT_TAG, "button -> don't advertise");
                 pgp_advertise_stop();
                 show_rgb_event(false, false, false, 0);
             }
-            else if (active_connections + 1 <= CONFIG_BT_ACL_CONNECTIONS)
+            else if (pgp_open_links() < CONFIG_BT_ACL_CONNECTIONS)
             {
-                // target connections reached but more connections still possible
+                // not advertising and a link is free: let a phone connect
                 ESP_LOGI(BUTTON_INPUT_TAG, "button -> advertise");
                 pgp_advertise();
                 show_rgb_event(false, false, true, 0);

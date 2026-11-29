@@ -5,6 +5,8 @@
 #include "nvs_helper.h"
 #include "settings.h"
 
+#include <string.h>
+
 #include "esp_log.h"
 #include "esp_system.h"
 #include "nvs_flash.h"
@@ -19,6 +21,15 @@ static const char KEY_USE_BUTTON[] = "usebut";
 static const char KEY_USE_LED[] = "useled";
 static const char KEY_SHOW_LED_INTERACTIONS[] = "ledinter";
 static const char KEY_VERBOSE[] = "verbose";
+static const char KEY_ALERT_VIBRATE[] = "alertvib";
+static const char KEY_ALERT_REPEAT[] = "alertrep";
+static const char KEY_ALERT_NONSTOP[] = "alertnonstop";
+static const char KEY_ALERT_CATCH[] = "alertcatch";
+static const char KEY_ALERT_DISCONNECT[] = "alertdisc";
+static const char KEY_CATCH_NEW_ONLY[] = "catchnew";
+static const char KEY_CATCH_SKIP_NEW[] = "catchskipnew";
+static const char KEY_SCREEN_TIMEOUT[] = "screentmo";
+static const char KEY_ALERT_NAMES[] = "alertnames";
 
 void init_config_storage()
 {
@@ -133,6 +144,57 @@ void read_stored_settings(bool use_mutex)
         }
     }
 
+    // alert hub settings (missing on devices set up before the alert hub existed)
+    int8_t alert_vibrate = 0;
+    uint8_t alert_repeat = 0;
+    if (nvs_get_i8(user_settings_handle, KEY_ALERT_VIBRATE, &alert_vibrate) == ESP_OK)
+    {
+        settings.alert_vibrate = (bool)alert_vibrate;
+    }
+    if (nvs_get_u8(user_settings_handle, KEY_ALERT_REPEAT, &alert_repeat) == ESP_OK)
+    {
+        settings.alert_repeat_min = alert_repeat;
+    }
+    int8_t alert_flag = 0;
+    if (nvs_get_i8(user_settings_handle, KEY_ALERT_NONSTOP, &alert_flag) == ESP_OK)
+    {
+        settings.alert_nonstop = (bool)alert_flag;
+    }
+    if (nvs_get_i8(user_settings_handle, KEY_ALERT_CATCH, &alert_flag) == ESP_OK)
+    {
+        settings.alert_catch_buzz = (bool)alert_flag;
+    }
+    if (nvs_get_i8(user_settings_handle, KEY_ALERT_DISCONNECT, &alert_flag) == ESP_OK)
+    {
+        settings.alert_disconnect_buzz = (bool)alert_flag;
+    }
+    if (nvs_get_i8(user_settings_handle, KEY_CATCH_NEW_ONLY, &alert_flag) == ESP_OK)
+    {
+        settings.catch_new_only = (bool)alert_flag;
+    }
+    if (nvs_get_i8(user_settings_handle, KEY_CATCH_SKIP_NEW, &alert_flag) == ESP_OK)
+    {
+        settings.catch_skip_new = (bool)alert_flag;
+    }
+    uint8_t screen_timeout = 0;
+    if (nvs_get_u8(user_settings_handle, KEY_SCREEN_TIMEOUT, &screen_timeout) == ESP_OK)
+    {
+        settings.alert_screen_timeout = screen_timeout;
+    }
+    // names from firmware with fewer phone slots (6 accounts) are kept: the
+    // rows keep their order and the new ones start empty
+    size_t names_size = sizeof(settings.alert_names);
+    memset(settings.alert_names, 0, sizeof(settings.alert_names));
+    if (nvs_get_blob(user_settings_handle, KEY_ALERT_NAMES, settings.alert_names, &names_size) != ESP_OK ||
+        names_size > sizeof(settings.alert_names) || names_size % ALERT_NAME_LEN != 0)
+    {
+        memset(settings.alert_names, 0, sizeof(settings.alert_names));
+    }
+    for (int i = 0; i < (int)(sizeof(settings.alert_names) / ALERT_NAME_LEN); i++)
+    {
+        settings.alert_names[i][ALERT_NAME_LEN - 1] = 0;
+    }
+
     nvs_close(user_settings_handle);
 
     if (use_mutex)
@@ -180,6 +242,26 @@ bool write_config_storage()
     all_ok = all_ok && nvs_write_check(CONFIG_STORAGE_TAG, err, KEY_CHOSEN_DEVICE);
     err = nvs_set_u8(user_settings_handle, KEY_CONNECTION_COUNT, settings.target_active_connections);
     all_ok = all_ok && nvs_write_check(CONFIG_STORAGE_TAG, err, KEY_CONNECTION_COUNT);
+
+    // alert hub
+    err = nvs_set_i8(user_settings_handle, KEY_ALERT_VIBRATE, settings.alert_vibrate);
+    all_ok = all_ok && nvs_write_check(CONFIG_STORAGE_TAG, err, KEY_ALERT_VIBRATE);
+    err = nvs_set_u8(user_settings_handle, KEY_ALERT_REPEAT, settings.alert_repeat_min);
+    all_ok = all_ok && nvs_write_check(CONFIG_STORAGE_TAG, err, KEY_ALERT_REPEAT);
+    err = nvs_set_i8(user_settings_handle, KEY_ALERT_NONSTOP, settings.alert_nonstop);
+    all_ok = all_ok && nvs_write_check(CONFIG_STORAGE_TAG, err, KEY_ALERT_NONSTOP);
+    err = nvs_set_i8(user_settings_handle, KEY_ALERT_CATCH, settings.alert_catch_buzz);
+    all_ok = all_ok && nvs_write_check(CONFIG_STORAGE_TAG, err, KEY_ALERT_CATCH);
+    err = nvs_set_i8(user_settings_handle, KEY_ALERT_DISCONNECT, settings.alert_disconnect_buzz);
+    all_ok = all_ok && nvs_write_check(CONFIG_STORAGE_TAG, err, KEY_ALERT_DISCONNECT);
+    err = nvs_set_i8(user_settings_handle, KEY_CATCH_NEW_ONLY, settings.catch_new_only);
+    all_ok = all_ok && nvs_write_check(CONFIG_STORAGE_TAG, err, KEY_CATCH_NEW_ONLY);
+    err = nvs_set_i8(user_settings_handle, KEY_CATCH_SKIP_NEW, settings.catch_skip_new);
+    all_ok = all_ok && nvs_write_check(CONFIG_STORAGE_TAG, err, KEY_CATCH_SKIP_NEW);
+    err = nvs_set_u8(user_settings_handle, KEY_SCREEN_TIMEOUT, settings.alert_screen_timeout);
+    all_ok = all_ok && nvs_write_check(CONFIG_STORAGE_TAG, err, KEY_SCREEN_TIMEOUT);
+    err = nvs_set_blob(user_settings_handle, KEY_ALERT_NAMES, settings.alert_names, sizeof(settings.alert_names));
+    all_ok = all_ok && nvs_write_check(CONFIG_STORAGE_TAG, err, KEY_ALERT_NAMES);
 
     // give it back in any of the following cases
     xSemaphoreGive(settings.mutex);
