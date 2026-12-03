@@ -32,6 +32,21 @@ typedef struct
 
 static stats_store_t store;
 
+// phone rows: which phone (Bluetooth name) each stats row belongs to
+#define PHONE_ROWS (ALERT_ACCOUNT_COUNT - ALERT_ACC_LOCAL0)
+typedef struct
+{
+    char name[PHONE_ROWS][ALERT_PHONE_NAME_LEN];
+    uint32_t last_used[PHONE_ROWS]; // use counter, larger = seen more recently
+    uint32_t counter;
+} phone_rows_t;
+static phone_rows_t phones;
+static const char NVS_KEY_PHONES[] = "phones";
+static int8_t slot_row[PHONE_ROWS]; // slot -> phone row, -1 = not known yet
+static bool phones_dirty = false;
+static bool tz_saved = false;
+static int16_t saved_tz = 0;
+
 typedef struct
 {
     uint32_t day[STATS_DAYS];
@@ -84,6 +99,10 @@ static void save()
     stats_store_t copy;
     xSemaphoreTake(lock, portMAX_DELAY);
     memcpy(&copy, &store, sizeof(copy));
+    static phone_rows_t pcopy;
+    bool save_phones = phones_dirty;
+    memcpy(&pcopy, &phones, sizeof(pcopy));
+    phones_dirty = false;
     dirty = false;
     save_soon = false;
     xSemaphoreGive(lock);
@@ -93,6 +112,8 @@ static void save()
     if (err == ESP_OK)
     {
         err = nvs_set_blob(h, NVS_KEY, &copy, sizeof(copy));
+        if (err == ESP_OK && save_phones)
+            err = nvs_set_blob(h, NVS_KEY_PHONES, &pcopy, sizeof(pcopy));
         if (err == ESP_OK)
             err = nvs_commit(h);
         nvs_close(h);
@@ -124,6 +145,8 @@ void daily_stats_init()
         return;
     lock = xSemaphoreCreateMutex();
     memset(&store, 0, sizeof(store));
+    memset(&phones, 0, sizeof(phones));
+    memset(slot_row, -1, sizeof(slot_row));
 
     nvs_handle_t h;
     if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK)
@@ -147,6 +170,13 @@ void daily_stats_init()
                 ESP_LOGI(STATS_TAG, "moved stats from the 4-phone layout");
             }
         }
+        if (nvs_get_i16(h, "tz", &saved_tz) == ESP_OK)
+            tz_saved = true;
+        size_t plen = sizeof(phones);
+        if (nvs_get_blob(h, NVS_KEY_PHONES, &phones, &plen) != ESP_OK || plen != sizeof(phones))
+            memset(&phones, 0, sizeof(phones));
+        for (int i = 0; i < PHONE_ROWS; i++)
+            phones.name[i][ALERT_PHONE_NAME_LEN - 1] = 0;
         nvs_close(h);
     }
 
@@ -162,11 +192,76 @@ void daily_stats_init()
     ESP_LOGI(STATS_TAG, "ready (%s)", clock_known ? "clock known" : "waiting for the settings page to send the time");
 }
 
+// lock held: the stats row for this phone name (takes a row if needed)
+static int row_for_name_locked(const char *name)
+{
+    int pick = -1;
+    for (int i = 0; i < PHONE_ROWS; i++)
+        if (phones.name[i][0] && strcmp(phones.name[i], name) == 0)
+            pick = i;
+    bool fresh = pick < 0;
+    for (int i = 0; pick < 0 && i < PHONE_ROWS; i++)
+        if (!phones.name[i][0])
+            pick = i; // unused row (rows from before names keep their counts)
+    if (pick < 0)
+    {
+        pick = 0; // all rows taken: the phone seen longest ago gives its row up
+        for (int i = 1; i < PHONE_ROWS; i++)
+            if (phones.last_used[i] < phones.last_used[pick])
+                pick = i;
+        int a = ALERT_ACC_LOCAL0 + pick;
+        for (int d = 0; d < STATS_DAYS; d++)
+            memset(store.count[d][a], 0, sizeof(store.count[d][a]));
+        memset(store.pending[a], 0, sizeof(store.pending[a]));
+        dirty = true;
+        ESP_LOGI(STATS_TAG, "row %d: %s replaces %s", pick, name, phones.name[pick]);
+    }
+    if (fresh)
+    {
+        strncpy(phones.name[pick], name, ALERT_PHONE_NAME_LEN - 1);
+        phones.name[pick][ALERT_PHONE_NAME_LEN - 1] = 0;
+    }
+    phones.last_used[pick] = ++phones.counter;
+    phones_dirty = true;
+    dirty = true;
+    return pick;
+}
+
+void daily_stats_phone_named(int slot, const char *name)
+{
+    if (!lock || slot < 0 || slot >= PHONE_ROWS || !name || !name[0])
+        return;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    slot_row[slot] = (int8_t)row_for_name_locked(name);
+    xSemaphoreGive(lock);
+}
+
+void daily_stats_phone_gone(int slot)
+{
+    if (!lock || slot < 0 || slot >= PHONE_ROWS)
+        return;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    slot_row[slot] = -1;
+    xSemaphoreGive(lock);
+}
+
 void daily_stats_count(int account, stat_event_t event)
 {
     if (!lock || account < 0 || account >= ALERT_ACCOUNT_COUNT || event >= STAT_KINDS)
         return;
     xSemaphoreTake(lock, portMAX_DELAY);
+    if (account >= ALERT_ACC_LOCAL0)
+    {
+        int slot = account - ALERT_ACC_LOCAL0;
+        if (slot_row[slot] < 0)
+        {
+            // name not read (yet): count it for "Phone <slot+1>"
+            char fallback[ALERT_PHONE_NAME_LEN];
+            snprintf(fallback, sizeof(fallback), "Phone %d", slot + 1);
+            slot_row[slot] = (int8_t)row_for_name_locked(fallback);
+        }
+        account = ALERT_ACC_LOCAL0 + slot_row[slot];
+    }
     if (clock_known)
         add(&store.count[slot_for(today())][account][event], 1);
     else
@@ -182,6 +277,19 @@ bool daily_stats_set_time(uint32_t epoch, int16_t tz_minutes)
         return false;
     xSemaphoreTake(lock, portMAX_DELAY);
     local_offset_s = (int64_t)epoch + (int64_t)tz_minutes * 60 - uptime_s();
+    if (!tz_saved || tz_minutes != saved_tz)
+    {
+        // kept so the clock can come from the internet (ha_link) after a power cut
+        nvs_handle_t h;
+        if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h) == ESP_OK)
+        {
+            nvs_set_i16(h, "tz", tz_minutes);
+            nvs_commit(h);
+            nvs_close(h);
+        }
+        saved_tz = tz_minutes;
+        tz_saved = true;
+    }
     bool was_known = clock_known;
     clock_known = true;
 
@@ -220,6 +328,13 @@ bool daily_stats_clock_known()
     return clock_known;
 }
 
+bool daily_stats_saved_tz(int16_t *tz_minutes)
+{
+    if (tz_saved && tz_minutes)
+        *tz_minutes = saved_tz;
+    return tz_saved;
+}
+
 void daily_stats_reset()
 {
     if (!lock)
@@ -251,8 +366,10 @@ size_t daily_stats_describe(char *out, size_t len, uint8_t days_ago)
         return 0;
 
     uint16_t rows[ALERT_ACCOUNT_COUNT][STAT_KINDS];
+    char names[PHONE_ROWS][ALERT_PHONE_NAME_LEN];
     long day = -1, now_day = -1;
     xSemaphoreTake(lock, portMAX_DELAY);
+    memcpy(names, phones.name, sizeof(names));
     if (clock_known)
     {
         now_day = today();
@@ -280,9 +397,10 @@ size_t daily_stats_describe(char *out, size_t len, uint8_t days_ago)
     n = w;
     for (int a = 0; a < ALERT_ACCOUNT_COUNT; a++)
     {
-        w = snprintf(out + n, len - n, "%d,%u,%u,%u,%u,%u,%u\n", a,
+        w = snprintf(out + n, len - n, "%d,%u,%u,%u,%u,%u,%u,%s\n", a,
                      rows[a][STAT_CAUGHT], rows[a][STAT_FLED], rows[a][STAT_SPUN],
-                     rows[a][STAT_BOX_FULL], rows[a][STAT_NO_BALLS], rows[a][STAT_BAG_FULL]);
+                     rows[a][STAT_BOX_FULL], rows[a][STAT_NO_BALLS], rows[a][STAT_BAG_FULL],
+                     a >= ALERT_ACC_LOCAL0 ? names[a - ALERT_ACC_LOCAL0] : "");
         if (w < 0 || (size_t)w >= len - n)
             break;
         n += w;

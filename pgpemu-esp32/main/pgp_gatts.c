@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include <string.h>
 
 #include "esp_system.h"
@@ -8,6 +9,7 @@
 #include "esp_gatts_api.h"
 #include "esp_gatt_common_api.h"
 #include "esp_bt_main.h"
+#include "nvs.h"
 
 #include "pgp_gatts.h"
 
@@ -229,6 +231,38 @@ static const esp_gatts_attr_db_t gatt_db_certificate[CERT_LAST_IDX] = {
         {{ESP_GATT_AUTO_RSP}, {ESP_UUID_LEN_128, (uint8_t *)&GATTS_CHAR_UUID_SFIDA_TO_CENTRAL, ESP_GATT_PERM_READ, MAX_VALUE_LENGTH, sizeof(cert_buffer), (uint8_t *)cert_buffer}},
 };
 
+// Bump when the GATT table changes (a characteristic added or removed). A
+// paired phone keeps its own copy of the table, so after an update it would
+// not see new settings until told: once per phone and table version, the hub
+// sends it a Service Changed indication after the link is encrypted.
+#define GATT_TABLE_VERSION 12
+
+void pgp_gatts_service_changed_if_needed(const uint8_t *bda)
+{
+    esp_gatt_if_t gatts_if = pgp_profile_tab[PROFILE_APP_IDX].gatts_if;
+    if (gatts_if == ESP_GATT_IF_NONE || !bda)
+        return;
+    char key[13];
+    snprintf(key, sizeof(key), "%02x%02x%02x%02x%02x%02x", bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
+    nvs_handle_t h;
+    if (nvs_open("gattver", NVS_READWRITE, &h) != ESP_OK)
+        return;
+    uint8_t seen = 0;
+    if (nvs_get_u8(h, key, &seen) != ESP_OK || seen != GATT_TABLE_VERSION)
+    {
+        esp_bd_addr_t addr;
+        memcpy(addr, bda, sizeof(addr));
+        esp_err_t err = esp_ble_gatts_send_service_change_indication(gatts_if, addr);
+        ESP_LOGI(BT_GATTS_TAG, "service changed sent to %s (table v%d): %d", key, GATT_TABLE_VERSION, err);
+        if (err == ESP_OK)
+        {
+            nvs_set_u8(h, key, GATT_TABLE_VERSION);
+            nvs_commit(h);
+        }
+    }
+    nvs_close(h);
+}
+
 void gatts_profile_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if, esp_ble_gatts_cb_param_t *param)
 {
     switch (event)
@@ -419,6 +453,7 @@ void gatts_profile_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts
     case ESP_GATTS_DISCONNECT_EVT:
         pgp_handshake_disconnect(param->disconnect.conn_id);
         phone_names_link_closed(param->disconnect.conn_id);
+        pgp_settings_link_closed(param->disconnect.conn_id);
 
         ESP_LOGW(BT_GATTS_TAG, "ESP_GATTS_DISCONNECT_EVT, reason=%d, active_connections=%d",
                  param->disconnect.reason, get_active_connections());

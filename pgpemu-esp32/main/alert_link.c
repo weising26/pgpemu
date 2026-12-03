@@ -1,3 +1,4 @@
+#include <stdlib.h>
 #include <string.h>
 
 #include "driver/gpio.h"
@@ -10,6 +11,7 @@
 
 #include "alerts.h"
 #include "daily_stats.h"
+#include "event_log.h"
 
 static const char LINK_TAG[] = "alert_link";
 static const int ALERT_LINE_MAX = 48;
@@ -47,15 +49,24 @@ void alert_link_handle_line(int account, const char *line)
         clean[n] = 0;
         alerts_set_phone_name(account, clean);
     }
+    else if (strncmp(kind, "RAW ", 4) == 0)
+    {
+        // the light pattern behind the Plus+'s last problem, for checking
+        event_log_add("Plus+ %d light: %.24s", account + 1, kind + 4);
+    }
+    else if (strncmp(kind, "BAT ", 4) == 0)
+    {
+        alerts_remote_battery(account, (uint16_t)atoi(kind + 4));
+    }
     else if (strncmp(kind, "OFF", 3) == 0)
     {
         alerts_remote_off(account);
     }
     else if (strcmp(kind, "EV MOVE") == 0)
     {
-        // the Plus+ moved (Sense motion sensor): wake the screen. Says nothing
-        // about the game, so it is not a heartbeat.
-        alerts_wake();
+        // the Plus+ moved (Sense motion sensor): wake the screen, at most every
+        // 5 min. Says nothing about the game, so it is not a heartbeat.
+        alerts_wake_motion(account);
     }
     else if (strncmp(kind, "EV ", 3) == 0)
     {

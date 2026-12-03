@@ -52,4 +52,7 @@ extern uint16_t battery_handle_table[BATTERY_LAST_IDX];
 extern uint16_t led_button_handle_table[LED_BUTTON_LAST_IDX];
 extern uint16_t certificate_handle_table[CERT_LAST_IDX];
 
+// tell a paired phone the GATT table changed (once per phone and table version)
+void pgp_gatts_service_changed_if_needed(const uint8_t *bda);
+
 #endif /* PGP_GATTS_H */

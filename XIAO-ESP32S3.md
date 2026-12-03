@@ -37,17 +37,17 @@ PIN.
 
 ## Tools
 
-- ESP-IDF v4.4.8 in `%USERPROFILE%\esp\esp-idf` (tools in `%USERPROFILE%\.espressif`)
-- Python 3.10 in `%USERPROFILE%\esp\python310`. It is not on PATH. The
+- ESP-IDF v4.4.8 in `C:\Users\WSPAI\esp\esp-idf` (tools in `%USERPROFILE%\.espressif`)
+- Python 3.10 in `C:\Users\WSPAI\esp\python310`. It is not on PATH. The
   Microsoft Store Python cannot create the virtual environments that ESP-IDF
   and Poetry need.
 
 ## Build and flash (PowerShell)
 
 ```powershell
-$env:PATH = "$env:USERPROFILE\esp\python310;$env:USERPROFILE\esp\python310\Scripts;$env:PATH"
-. $env:USERPROFILE\esp\esp-idf\export.ps1
-cd <your pgpemu folder>\pgpemu-esp32
+$env:PATH = "C:\Users\WSPAI\esp\python310;C:\Users\WSPAI\esp\python310\Scripts;$env:PATH"
+. C:\Users\WSPAI\esp\esp-idf\export.ps1
+cd C:\Users\WSPAI\Downloads\pgpemu\pgpemu-esp32
 idf.py set-target esp32s3   # only the first time, or after switching targets
 idf.py build
 ```
@@ -68,7 +68,7 @@ Put your dumped secrets in `secrets/secrets.yaml`. The file is git-ignored and
 must never be committed. Close any serial monitor, then:
 
 ```powershell
-cd <your pgpemu folder>\secrets
+cd C:\Users\WSPAI\Downloads\pgpemu\secrets
 python -m poetry run python secrets_upload.py secrets.yaml COM13
 ```
 

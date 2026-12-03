@@ -7,6 +7,20 @@
 // max length of an alert account name, including the terminating 0
 #define ALERT_NAME_LEN 13
 
+// alert hub: which buzz pattern each alert plays (settings v13), see alerts.c
+enum
+{
+    BUZZ_FOR_BOX_FULL = 0,
+    BUZZ_FOR_NO_BALLS,
+    BUZZ_FOR_BAG_FULL,
+    BUZZ_FOR_LOW_BATTERY,
+    BUZZ_FOR_CATCH,
+    BUZZ_FOR_DISCONNECT,
+    BUZZ_FOR_CONNECT,
+    BUZZ_KINDS
+};
+#define BUZZ_PATTERNS 10 // pattern 0 = off
+
 typedef struct
 {
     // any read/write must lock this
@@ -24,6 +38,8 @@ typedef struct
     bool catch_new_only;
     // with autocatch: leave new Pokemon alone, catch registered ones only
     bool catch_skip_new;
+    // alert hub: a Plus+ that was still for 2 min and moves wakes the screen
+    bool motion_wake;
 
     // waste a bit of power to keep your powerbank from turning us off
     bool powerbank_ping;
@@ -62,7 +78,14 @@ typedef struct
 
     // alert hub: display names, see ALERT_ACCOUNT_COUNT in alerts.h
     char alert_names[8][ALERT_NAME_LEN]; // ALERT_ACCOUNT_COUNT
+
+    // alert hub: buzz pattern per alert (BUZZ_FOR_*), 0 = off
+    uint8_t buzz_pattern[BUZZ_KINDS];
 } Settings;
+
+// storage full: long, out of balls: medium, bag full: two taps, low battery:
+// three taps, catch: short, disconnected: short-long code, connected: two taps
+#define BUZZ_PATTERN_DEFAULTS {3, 2, 4, 5, 1, 7, 4}
 
 extern Settings settings;
 

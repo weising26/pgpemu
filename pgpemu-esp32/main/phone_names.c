@@ -6,6 +6,7 @@
 #include "sdkconfig.h"
 
 #include "alerts.h"
+#include "daily_stats.h"
 #include "phone_names.h"
 #include "pgp_handshake_multi.h"
 
@@ -105,7 +106,10 @@ static void got_name(link_t *l, const uint8_t *value, int len)
     int slot = get_client_slot(l->server_conn);
     ESP_LOGI(TAG, "conn_id=%d (phone %d): \"%s\"", l->server_conn, slot + 1, name);
     if (slot >= 0)
+    {
         alerts_set_phone_name(ALERT_ACC_LOCAL0 + slot, name);
+        daily_stats_phone_named(slot, name);
+    }
 }
 
 static void gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_if, esp_ble_gattc_cb_param_t *p)

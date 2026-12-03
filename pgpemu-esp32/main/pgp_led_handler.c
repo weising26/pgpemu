@@ -8,6 +8,7 @@
 
 #include "alerts.h"
 #include "daily_stats.h"
+#include "event_log.h"
 #include "led_output.h"
 #include "log_tags.h"
 #include "pgp_autobutton.h"
@@ -15,6 +16,48 @@
 #include "settings.h"
 
 static const int led_duration_ms = 200;
+
+// What the last "in range" light on each phone slot was for. A blinking red
+// right after a PokeStop light means the stop couldn't be spun (moving too
+// fast, out of range, no connection); after a Pokemon light it means out of
+// Poke Balls.
+enum
+{
+    PROMPT_NONE = 0,
+    PROMPT_POKEMON,
+    PROMPT_STOP
+};
+static uint8_t last_prompt[CONFIG_BT_ACL_CONNECTIONS];
+static TickType_t last_prompt_at[CONFIG_BT_ACL_CONNECTIONS];
+static const TickType_t PROMPT_CONTEXT = pdMS_TO_TICKS(60000);
+
+static void note_prompt(int slot, uint8_t kind)
+{
+    if (slot >= 0 && slot < CONFIG_BT_ACL_CONNECTIONS)
+    {
+        last_prompt[slot] = kind;
+        last_prompt_at[slot] = xTaskGetTickCount();
+    }
+}
+
+// the light behind a problem, for checking a wrong detection on the page
+static void log_raw(int slot, const uint8_t *buffer, int len)
+{
+    char hex[2 * 12 + 1];
+    int n = 0;
+    for (int i = 3; i < len && n + 2 < (int)sizeof(hex); i++)
+        n += snprintf(hex + n, sizeof(hex) - n, "%02x", buffer[i]);
+    hex[n] = 0;
+    event_log_add("Phone %d light: %s", slot + 1, hex);
+}
+
+// what the red light answers: the last "in range" light within 60 s
+static uint8_t prompt_context(int slot)
+{
+    if (slot < 0 || slot >= CONFIG_BT_ACL_CONNECTIONS || xTaskGetTickCount() - last_prompt_at[slot] >= PROMPT_CONTEXT)
+        return PROMPT_NONE;
+    return last_prompt[slot];
+}
 
 void handle_led_notify_from_app(esp_gatt_if_t gatts_if, uint16_t conn_id, const uint8_t *buffer)
 {
@@ -125,30 +168,68 @@ void handle_led_notify_from_app(esp_gatt_if_t gatts_if, uint16_t conn_id, const 
         show_rgb_event(true, false, false, 3 * led_duration_ms);
         ESP_LOG_BUFFER_HEX_LEVEL(LEDHANDLER_TAG, buffer, raw_len, ESP_LOG_WARN);
         alerts_report_problem(alert_account, ALERT_BAG_FULL);
+        log_raw(slot, buffer, raw_len);
         daily_stats_count(alert_account, STAT_BAG_FULL);
     }
     else if (count_red && count_off && count_red == count_notoff)
     {
         // blinking just red
-        ESP_LOGW(LEDHANDLER_TAG, "Pokeballs are empty or Pokestop went out of range.");
-        show_rgb_event(true, false, false, 1 * led_duration_ms);
         ESP_LOG_BUFFER_HEX_LEVEL(LEDHANDLER_TAG, buffer, raw_len, ESP_LOG_WARN);
-        alerts_report_problem(alert_account, ALERT_NO_BALLS);
-        daily_stats_count(alert_account, STAT_NO_BALLS);
+        show_rgb_event(true, false, false, 1 * led_duration_ms);
+        // Red is only a Pokemon problem right after a Pokemon light (green or
+        // yellow, then red). After a PokeStop light it means the stop couldn't
+        // be spun; with neither before it, it is only logged.
+        uint8_t ctx = prompt_context(slot);
+        if (ctx == PROMPT_POKEMON)
+        {
+            ESP_LOGW(LEDHANDLER_TAG, "Pokeballs are empty.");
+            alerts_report_problem(alert_account, ALERT_NO_BALLS);
+            daily_stats_count(alert_account, STAT_NO_BALLS);
+        }
+        else if (ctx == PROMPT_STOP)
+        {
+            ESP_LOGW(LEDHANDLER_TAG, "Can't spin Pokestop (too fast, out of range or no connection).");
+            event_log_add("Phone %d: can't spin PokeStop", slot + 1);
+        }
+        else
+        {
+            ESP_LOGW(LEDHANDLER_TAG, "Blinking red with no Pokemon or Pokestop light before it: not alerted.");
+            event_log_add("Phone %d: red light (no alert)", slot + 1);
+        }
+        log_raw(slot, buffer, raw_len);
+        note_prompt(slot, PROMPT_NONE);
     }
     else if (count_red && !count_off && count_red == count_notoff)
     {
-        // only red
-        ESP_LOGW(LEDHANDLER_TAG, "Can't catch Pokemon. Box is full.");
-        show_rgb_event(true, false, false, 3 * led_duration_ms);
+        // only red (solid)
         ESP_LOG_BUFFER_HEX_LEVEL(LEDHANDLER_TAG, buffer, raw_len, ESP_LOG_WARN);
-        alerts_report_problem(alert_account, ALERT_BOX_FULL);
-        daily_stats_count(alert_account, STAT_BOX_FULL);
+        show_rgb_event(true, false, false, 3 * led_duration_ms);
+        // storage full is green then red; see the blinking red case above
+        uint8_t ctx = prompt_context(slot);
+        if (ctx == PROMPT_POKEMON)
+        {
+            ESP_LOGW(LEDHANDLER_TAG, "Can't catch Pokemon. Box is full.");
+            alerts_report_problem(alert_account, ALERT_BOX_FULL);
+            daily_stats_count(alert_account, STAT_BOX_FULL);
+        }
+        else if (ctx == PROMPT_STOP)
+        {
+            ESP_LOGW(LEDHANDLER_TAG, "Can't spin Pokestop (solid red after a stop light).");
+            event_log_add("Phone %d: can't spin PokeStop", slot + 1);
+        }
+        else
+        {
+            ESP_LOGW(LEDHANDLER_TAG, "Solid red with no Pokemon or Pokestop light before it: not alerted.");
+            event_log_add("Phone %d: red light (no alert)", slot + 1);
+        }
+        log_raw(slot, buffer, raw_len);
+        note_prompt(slot, PROMPT_NONE);
     }
     else if (count_green && count_green == count_notoff)
     {
         // blinking green
         ESP_LOGI(LEDHANDLER_TAG, "Pokemon in range!");
+        note_prompt(slot, PROMPT_POKEMON);
         if (get_setting(&settings.autocatch) && !get_setting(&settings.catch_new_only))
         {
             press_button = true;
@@ -162,6 +243,7 @@ void handle_led_notify_from_app(esp_gatt_if_t gatts_if, uint16_t conn_id, const 
     {
         // blinking yellow
         ESP_LOGI(LEDHANDLER_TAG, "New Pokemon in range!");
+        note_prompt(slot, PROMPT_POKEMON);
         // catch mode Off now also leaves new Pokemon alone (it used to catch them)
         press_button = get_setting(&settings.autocatch) && !get_setting(&settings.catch_skip_new);
         if (!press_button && get_setting(&settings.autocatch))
@@ -173,6 +255,7 @@ void handle_led_notify_from_app(esp_gatt_if_t gatts_if, uint16_t conn_id, const 
     {
         // blinking blue
         ESP_LOGI(LEDHANDLER_TAG, "Pokestop in range!");
+        note_prompt(slot, PROMPT_STOP);
         if (get_setting(&settings.autospin))
         {
             press_button = true;

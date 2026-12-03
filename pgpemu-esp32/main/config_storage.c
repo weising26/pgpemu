@@ -28,8 +28,10 @@ static const char KEY_ALERT_CATCH[] = "alertcatch";
 static const char KEY_ALERT_DISCONNECT[] = "alertdisc";
 static const char KEY_CATCH_NEW_ONLY[] = "catchnew";
 static const char KEY_CATCH_SKIP_NEW[] = "catchskipnew";
+static const char KEY_MOTION_WAKE[] = "motionwake";
 static const char KEY_SCREEN_TIMEOUT[] = "screentmo";
 static const char KEY_ALERT_NAMES[] = "alertnames";
+static const char KEY_BUZZ_PATTERNS[] = "buzzpat";
 
 void init_config_storage()
 {
@@ -176,6 +178,10 @@ void read_stored_settings(bool use_mutex)
     {
         settings.catch_skip_new = (bool)alert_flag;
     }
+    if (nvs_get_i8(user_settings_handle, KEY_MOTION_WAKE, &alert_flag) == ESP_OK)
+    {
+        settings.motion_wake = (bool)alert_flag;
+    }
     uint8_t screen_timeout = 0;
     if (nvs_get_u8(user_settings_handle, KEY_SCREEN_TIMEOUT, &screen_timeout) == ESP_OK)
     {
@@ -193,6 +199,19 @@ void read_stored_settings(bool use_mutex)
     for (int i = 0; i < (int)(sizeof(settings.alert_names) / ALERT_NAME_LEN); i++)
     {
         settings.alert_names[i][ALERT_NAME_LEN - 1] = 0;
+    }
+    // buzz patterns (v13): kept only if every entry is a known pattern;
+    // firmware before v13 has none and keeps the defaults
+    uint8_t patterns[BUZZ_KINDS];
+    size_t patterns_size = sizeof(patterns);
+    if (nvs_get_blob(user_settings_handle, KEY_BUZZ_PATTERNS, patterns, &patterns_size) == ESP_OK &&
+        patterns_size == sizeof(patterns))
+    {
+        bool ok = true;
+        for (int i = 0; i < BUZZ_KINDS; i++)
+            ok = ok && patterns[i] < BUZZ_PATTERNS;
+        if (ok)
+            memcpy(settings.buzz_pattern, patterns, sizeof(patterns));
     }
 
     nvs_close(user_settings_handle);
@@ -258,10 +277,14 @@ bool write_config_storage()
     all_ok = all_ok && nvs_write_check(CONFIG_STORAGE_TAG, err, KEY_CATCH_NEW_ONLY);
     err = nvs_set_i8(user_settings_handle, KEY_CATCH_SKIP_NEW, settings.catch_skip_new);
     all_ok = all_ok && nvs_write_check(CONFIG_STORAGE_TAG, err, KEY_CATCH_SKIP_NEW);
+    err = nvs_set_i8(user_settings_handle, KEY_MOTION_WAKE, settings.motion_wake);
+    all_ok = all_ok && nvs_write_check(CONFIG_STORAGE_TAG, err, KEY_MOTION_WAKE);
     err = nvs_set_u8(user_settings_handle, KEY_SCREEN_TIMEOUT, settings.alert_screen_timeout);
     all_ok = all_ok && nvs_write_check(CONFIG_STORAGE_TAG, err, KEY_SCREEN_TIMEOUT);
     err = nvs_set_blob(user_settings_handle, KEY_ALERT_NAMES, settings.alert_names, sizeof(settings.alert_names));
     all_ok = all_ok && nvs_write_check(CONFIG_STORAGE_TAG, err, KEY_ALERT_NAMES);
+    err = nvs_set_blob(user_settings_handle, KEY_BUZZ_PATTERNS, settings.buzz_pattern, sizeof(settings.buzz_pattern));
+    all_ok = all_ok && nvs_write_check(CONFIG_STORAGE_TAG, err, KEY_BUZZ_PATTERNS);
 
     // give it back in any of the following cases
     xSemaphoreGive(settings.mutex);

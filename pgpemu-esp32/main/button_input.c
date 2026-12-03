@@ -10,6 +10,7 @@
 #include "board_pins.h"
 #include "pgp_handshake_multi.h"
 #include "pgp_gap.h"
+#include "event_log.h"
 #include "led_output.h"
 #include "log_tags.h"
 #include "settings.h"
@@ -91,6 +92,7 @@ static void button_input_task(void *pvParameters)
             if (pgp_is_advertising())
             {
                 ESP_LOGI(BUTTON_INPUT_TAG, "button -> don't advertise");
+                event_log_add("BOOT: advertising off");
                 pgp_advertise_stop();
                 show_rgb_event(false, false, false, 0);
             }
@@ -98,6 +100,7 @@ static void button_input_task(void *pvParameters)
             {
                 // not advertising and a link is free: let a phone connect
                 ESP_LOGI(BUTTON_INPUT_TAG, "button -> advertise");
+                event_log_add("BOOT: advertising on");
                 pgp_advertise();
                 show_rgb_event(false, false, true, 0);
             }

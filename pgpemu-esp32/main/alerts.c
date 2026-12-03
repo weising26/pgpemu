@@ -12,6 +12,7 @@
 #include "alert_link.h"
 #include "board_pins.h"
 #include "daily_stats.h"
+#include "event_log.h"
 #include "oled.h"
 #include "settings.h"
 
@@ -22,22 +23,47 @@ static const TickType_t REMOTE_TIMEOUT = pdMS_TO_TICKS(15000);
 static const TickType_t TASK_PERIOD = pdMS_TO_TICKS(250);
 static const TickType_t SCREEN_PERIOD = pdMS_TO_TICKS(1000);
 
-// Buzz patterns: on/off times in ms, 0-terminated.
-// Pokemon storage full is the strongest, item bag full only taps once.
-static const uint16_t BUZZ_BOX_FULL[] = {2500, 0};          // 2.5 s
-static const uint16_t BUZZ_NO_BALLS[] = {1500, 0};          // 1.5 s
-static const uint16_t BUZZ_BAG_FULL[] = {120, 150, 120, 0}; // two short taps, once
-static const uint16_t BUZZ_CATCH[] = {300, 0};              // one short buzz
-// disconnect: short long short long, short short long long (once)
+// Buzz patterns: on/off times in ms, 0-terminated. Each alert plays the
+// pattern picked on the settings page (settings.buzz_pattern, BUZZ_FOR_*);
+// the numbers are the page's list, 0 = off. Defaults: BUZZ_PATTERN_DEFAULTS.
+static const uint16_t BUZZ_SHORT[] = {300, 0};                       // 1 short buzz
+static const uint16_t BUZZ_MEDIUM[] = {1500, 0};                     // 2 medium, 1.5 s
+static const uint16_t BUZZ_LONG[] = {2500, 0};                       // 3 long, 2.5 s
+static const uint16_t BUZZ_TWO_TAPS[] = {120, 150, 120, 0};          // 4 two short taps
+static const uint16_t BUZZ_THREE_TAPS[] = {80, 120, 80, 120, 80, 0}; // 5 three quick taps
+static const uint16_t BUZZ_HEARTBEAT[] = {150, 120, 400, 0};         // 6 heartbeat
+// 7 short-long code: short long short long, short short long long
 #define BZ_S 150
 #define BZ_L 500
 #define BZ_GAP 150
-static const uint16_t BUZZ_DISCONNECT[] = {BZ_S, BZ_GAP, BZ_L, BZ_GAP, BZ_S, BZ_GAP, BZ_L, BZ_GAP,
-                                           BZ_S, BZ_GAP, BZ_S, BZ_GAP, BZ_L, BZ_GAP, BZ_L, 0};
+static const uint16_t BUZZ_CODE[] = {BZ_S, BZ_GAP, BZ_L, BZ_GAP, BZ_S, BZ_GAP, BZ_L, BZ_GAP,
+                                     BZ_S, BZ_GAP, BZ_S, BZ_GAP, BZ_L, BZ_GAP, BZ_L, 0};
+static const uint16_t BUZZ_LONG_SHORT_LONG[] = {600, 200, 150, 200, 600, 0};            // 8
+static const uint16_t BUZZ_FOUR_TAPS[] = {100, 120, 100, 120, 100, 120, 100, 0};        // 9 four taps
+static const uint16_t *const PATTERNS[BUZZ_PATTERNS] = {
+    NULL, BUZZ_SHORT, BUZZ_MEDIUM, BUZZ_LONG, BUZZ_TWO_TAPS, BUZZ_THREE_TAPS,
+    BUZZ_HEARTBEAT, BUZZ_CODE, BUZZ_LONG_SHORT_LONG, BUZZ_FOUR_TAPS};
+
+// the pattern picked for an alert, NULL = off
+static const uint16_t *pattern_for(int kind)
+{
+    uint8_t p = get_setting_uint8(&settings.buzz_pattern[kind]);
+    return p < BUZZ_PATTERNS ? PATTERNS[p] : NULL;
+}
+
+static uint32_t pattern_ms(const uint16_t *pattern)
+{
+    uint32_t ms = 0;
+    for (int i = 0; pattern && pattern[i]; i++)
+        ms += pattern[i];
+    return ms;
+}
+
 // "Nonstop": storage full and out of balls buzz in bursts until fixed or
-// acknowledged: 15 s of the pattern, 1 min quiet, 15 s again, ...
-static const TickType_t BOX_FULL_PERIOD = pdMS_TO_TICKS(3500); // 2.5 s on, 1 s off
-static const TickType_t NO_BALLS_PERIOD = pdMS_TO_TICKS(5000); // 1.5 s on, 3.5 s off
+// acknowledged: 15 s of the pattern, 1 min quiet, 15 s again, ... Within a
+// burst the pattern repeats with a pause (storage full 1 s, out of balls 3.5 s).
+static const uint32_t BOX_FULL_PAUSE_MS = 1000;
+static const uint32_t NO_BALLS_PAUSE_MS = 3500;
 static const TickType_t BURST_ON = pdMS_TO_TICKS(15000);       // 15 s buzzing
 static const TickType_t BURST_CYCLE = pdMS_TO_TICKS(75000);    // then 60 s quiet
 // The game shows storage full / out of balls again at every encounter or spin
@@ -62,6 +88,8 @@ typedef struct
     TickType_t since[PROBLEM_KINDS];     // first seen
     TickType_t last_seen[PROBLEM_KINDS]; // last reported by the game
     char phone_name[ALERT_PHONE_NAME_LEN]; // phone rows: the phone's Bluetooth name
+    uint16_t battery_mv;  // Plus+ rows: last battery reading, 0 = none
+    bool battery_low;
 } account_t;
 
 // account states, also sent to the settings page (alerts_describe)
@@ -82,6 +110,9 @@ static SemaphoreHandle_t lock = NULL;
 // set by a new problem (PROBLEM_BIT) / a catch, taken by the task
 static uint8_t pending_problem = 0;
 static bool pending_catch = false;
+static bool pending_low_battery = false;
+static bool pending_connect = false;      // an account came (back) into the game
+static volatile int pending_try = -1;     // settings page "try": pattern to play once
 static int prev_state[ALERT_ACCOUNT_COUNT]; // task only: last ST_* per account
 
 // screen sleep
@@ -127,6 +158,22 @@ static const char *problem_label(alert_problem_t problem)
     }
 }
 
+// wording for the event log on the settings page
+static const char *event_label(alert_problem_t problem)
+{
+    switch (problem)
+    {
+    case ALERT_BAG_FULL:
+        return "item bag full";
+    case ALERT_BOX_FULL:
+        return "Pokemon storage full";
+    case ALERT_NO_BALLS:
+        return "out of Poke Balls";
+    default:
+        return "?";
+    }
+}
+
 alert_problem_t alerts_problem_from_code(const char *code)
 {
     if (!code)
@@ -147,6 +194,13 @@ static bool valid(int account)
 
 // a phone row shows the phone's own Bluetooth name once known, else the name
 // set on the page, else "Phone N"
+// name for the event log: the row's own name if known, else "Phone 1" etc.
+// (no settings mutex, so it is safe with the alerts lock held)
+static const char *log_name(int account)
+{
+    return accounts[account].phone_name[0] ? accounts[account].phone_name : DEFAULT_NAMES[account];
+}
+
 static void get_name(int account, const account_t *a, char *out, size_t len)
 {
     out[0] = 0;
@@ -184,6 +238,7 @@ void alerts_report_problem(int account, alert_problem_t problem)
         a->since[problem] = xTaskGetTickCount();
         pending_problem |= PROBLEM_BIT(problem);
         ESP_LOGW(ALERTS_TAG, "account %d: %s", account, alerts_problem_code(problem));
+        event_log_add("%s: %s", log_name(account), event_label(problem));
     }
     xSemaphoreGive(lock);
 }
@@ -198,6 +253,7 @@ static void clear_problems(int account, uint8_t mask)
         if (a->problems & mask & PROBLEM_BIT(p))
         {
             ESP_LOGI(ALERTS_TAG, "account %d: %s cleared", account, alerts_problem_code(p));
+            event_log_add("%s: %s cleared", log_name(account), event_label(p));
         }
     }
     a->problems &= ~mask;
@@ -233,6 +289,9 @@ void alerts_local_connection(int account, bool connected)
     // a phone slot is not tied to one account across reconnects, so a
     // disconnect clears the slot's problems; the row then shows "disconnected"
     bool disc_alert = accounts[account].disc_alert;
+    event_log_add("%s %s", log_name(account), connected ? "connected" : "disconnected");
+    // stats follow the phone, not the slot: forget which phone this slot had
+    daily_stats_phone_gone(account - ALERT_ACC_LOCAL0);
     char phone_name[ALERT_PHONE_NAME_LEN];
     memcpy(phone_name, accounts[account].phone_name, sizeof(phone_name));
     memset(&accounts[account], 0, sizeof(account_t));
@@ -254,8 +313,11 @@ void alerts_set_phone_name(int account, const char *name)
     if (!valid(account) || !name)
         return;
     xSemaphoreTake(lock, portMAX_DELAY);
+    bool changed = strncmp(accounts[account].phone_name, name, ALERT_PHONE_NAME_LEN - 1) != 0;
     strncpy(accounts[account].phone_name, name, ALERT_PHONE_NAME_LEN - 1);
     accounts[account].phone_name[ALERT_PHONE_NAME_LEN - 1] = 0;
+    if (changed && name[0])
+        event_log_add("%s is %s", DEFAULT_NAMES[account], name);
     xSemaphoreGive(lock);
 }
 
@@ -271,6 +333,31 @@ void alerts_remote_off(int account)
     prev_state[account] = 0;
     xSemaphoreGive(lock);
     ESP_LOGI(ALERTS_TAG, "account %d: alert link turned off on the Plus+", account);
+}
+
+void alerts_remote_battery(int account, uint16_t mv)
+{
+    if (!valid(account) || account >= ALERT_ACC_LOCAL0)
+        return;
+    // the Plus+ reads 0 or nonsense without a battery: treat as "none"
+    if (mv < 2800 || mv > 4400)
+        mv = 0;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    account_t *a = &accounts[account];
+    a->battery_mv = mv;
+    if (mv && !a->battery_low && mv < ALERT_BATTERY_LOW_MV)
+    {
+        a->battery_low = true;
+        pending_low_battery = true;
+        wake_request = true;
+        event_log_add("%s: battery low (%u.%02u V)", log_name(account), mv / 1000, (mv % 1000) / 10);
+    }
+    else if (a->battery_low && (!mv || mv > ALERT_BATTERY_OK_MV))
+    {
+        a->battery_low = false;
+        event_log_add("%s: battery OK again", log_name(account));
+    }
+    xSemaphoreGive(lock);
 }
 
 void alerts_remote_heartbeat(int account, bool game)
@@ -292,6 +379,23 @@ bool alerts_wake()
     return was_off;
 }
 
+// a MOVE comes every 2 s while a board moves: still = no MOVE for this long
+static const TickType_t STILL_BEFORE_WAKE = pdMS_TO_TICKS(2 * 60000);
+static TickType_t last_move[ALERT_ACC_LOCAL0];
+static bool moved_before[ALERT_ACC_LOCAL0];
+
+void alerts_wake_motion(int account)
+{
+    if (account < 0 || account >= ALERT_ACC_LOCAL0)
+        return;
+    TickType_t now = xTaskGetTickCount();
+    bool was_still = !moved_before[account] || now - last_move[account] >= STILL_BEFORE_WAKE;
+    last_move[account] = now;
+    moved_before[account] = true;
+    if (was_still && get_setting(&settings.motion_wake))
+        wake_request = true;
+}
+
 void alerts_ack_all()
 {
     if (!lock)
@@ -308,6 +412,7 @@ void alerts_ack_all()
     pending_problem = 0;
     xSemaphoreGive(lock);
     ESP_LOGI(ALERTS_TAG, "problems acknowledged");
+    event_log_add("Alerts acknowledged");
 }
 
 bool alerts_has_unacked()
@@ -457,8 +562,10 @@ size_t alerts_describe(char *out, size_t len)
         char codes[40];
         problem_codes(copy[i].problems, codes, sizeof(codes));
         uint32_t age = oldest_age_s(&copy[i], now);
-        int w = snprintf(out + n, len - n, "%d,%s,%d,%s,%d,%u,%d\n", i, name, state,
-                         codes, copy[i].acked ? 1 : 0, (unsigned)age, copy[i].disc_alert ? 1 : 0);
+        // 8th field (v9): Plus+ battery in mV, 0 = unknown
+        int w = snprintf(out + n, len - n, "%d,%s,%d,%s,%d,%u,%d,%u\n", i, name, state,
+                         codes, copy[i].acked ? 1 : 0, (unsigned)age, copy[i].disc_alert ? 1 : 0,
+                         (unsigned)copy[i].battery_mv);
         if (w < 0 || (size_t)w >= len - n)
         {
             break;
@@ -490,23 +597,23 @@ static void buzz(const uint16_t *pattern)
 
 void alerts_buzz_demo()
 {
-    static const struct
+    static const char *const NAMES[BUZZ_KINDS] = {
+        "Pokemon storage full", "out of balls", "item bag full", "low battery",
+        "catch", "disconnected", "connected"};
+    for (int i = 0; i < BUZZ_KINDS; i++)
     {
-        const char *name;
-        const uint16_t *pattern;
-    } demo[] = {
-        {"Pokemon storage full", BUZZ_BOX_FULL},
-        {"out of balls", BUZZ_NO_BALLS},
-        {"item bag full", BUZZ_BAG_FULL},
-        {"catch", BUZZ_CATCH},
-        {"disconnected", BUZZ_DISCONNECT},
-    };
-    for (int i = 0; i < sizeof(demo) / sizeof(demo[0]); i++)
-    {
-        ESP_LOGI(ALERTS_TAG, "buzz demo: %s", demo[i].name);
-        buzz(demo[i].pattern);
+        const uint16_t *pattern = pattern_for(i);
+        ESP_LOGI(ALERTS_TAG, "buzz demo: %s%s", NAMES[i], pattern ? "" : " (off)");
+        if (pattern)
+            buzz(pattern);
         vTaskDelay(pdMS_TO_TICKS(2000));
     }
+}
+
+void alerts_try_buzz(int pattern)
+{
+    if (pattern > 0 && pattern < BUZZ_PATTERNS)
+        pending_try = pattern; // the alert task plays it: never block the caller
 }
 
 // ---- screen ----
@@ -639,6 +746,10 @@ static void draw_screen(const account_t *acc, TickType_t now)
                 snprintf(status, sizeof(status), "%s", label); // no room for the age
 
         }
+        else if (a->battery_low)
+        {
+            snprintf(status, sizeof(status), "LOW BAT %u.%uV", a->battery_mv / 1000, (a->battery_mv % 1000) / 100);
+        }
         else
         {
             snprintf(status, sizeof(status), "%s", state == ST_OK ? "ok" : state == ST_NO_GAME ? "no game" : "waiting");
@@ -674,6 +785,10 @@ static void alerts_task(void *arg)
         bool disc_buzz = get_setting(&settings.alert_disconnect_buzz);
         uint32_t screen_ticks = pdMS_TO_TICKS((uint32_t)get_setting_uint8(&settings.alert_screen_timeout) * 10000);
         uint32_t repeat_ticks = pdMS_TO_TICKS((uint32_t)get_setting_uint8(&settings.alert_repeat_min) * 60000);
+        // patterns read before taking the alerts lock (they take the settings mutex)
+        const uint16_t *pat[BUZZ_KINDS];
+        for (int k = 0; k < BUZZ_KINDS; k++)
+            pat[k] = pattern_for(k);
 
         // states first (outside the lock: phone_slots() takes the settings mutex)
         xSemaphoreTake(lock, portMAX_DELAY);
@@ -695,10 +810,18 @@ static void alerts_task(void *arg)
                 accounts[i].disc_alert = true;
                 disconnected = true;
                 ESP_LOGW(ALERTS_TAG, "account %d: %s", i, states[i] == ST_NO_SIGNAL ? "no signal" : "disconnected");
+                if (i < ALERT_ACC_LOCAL0)
+                    event_log_add("%s: %s", log_name(i), states[i] == ST_NO_SIGNAL ? "no signal" : "left the game");
             }
             else if (states[i] == ST_OK)
             {
                 accounts[i].disc_alert = false;
+                if (prev_state[i] != ST_OK)
+                {
+                    // a phone finished the GO Plus handshake, or a Plus+ is in game
+                    pending_connect = true;
+                    ESP_LOGI(ALERTS_TAG, "account %d: in game", i);
+                }
             }
             prev_state[i] = states[i];
             for (int k = 0; k < sizeof(ALL_PROBLEMS) / sizeof(ALL_PROBLEMS[0]); k++)
@@ -708,6 +831,7 @@ static void alerts_task(void *arg)
                     now - accounts[i].last_seen[p] >= URGENT_EXPIRY)
                 {
                     ESP_LOGI(ALERTS_TAG, "account %d: %s not shown again for 5 min", i, alerts_problem_code(p));
+                    event_log_add("%s: %s not seen for 5 min", log_name(i), event_label(p));
                     clear_problems(i, PROBLEM_BIT(p));
                 }
             }
@@ -729,9 +853,9 @@ static void alerts_task(void *arg)
         // until fixed or acknowledged, or once every "remind" minutes. Item bag full: two short taps, once.
         const uint16_t *pattern = NULL;
         bool pattern_on = vibrate;
-        if (disconnected && disc_buzz)
+        if (disconnected && disc_buzz && pat[BUZZ_FOR_DISCONNECT])
         {
-            pattern = BUZZ_DISCONNECT;
+            pattern = pat[BUZZ_FOR_DISCONNECT];
             pattern_on = true;
             pending_problem |= fresh; // a new problem buzzes next time round
             fresh = 0;
@@ -739,7 +863,9 @@ static void alerts_task(void *arg)
         else if (urgent)
         {
             bool box = urgent & PROBLEM_BIT(ALERT_BOX_FULL);
-            TickType_t period = box ? BOX_FULL_PERIOD : NO_BALLS_PERIOD;
+            const uint16_t *urgent_pattern = pat[box ? BUZZ_FOR_BOX_FULL : BUZZ_FOR_NO_BALLS];
+            TickType_t period = pdMS_TO_TICKS(pattern_ms(urgent_pattern) +
+                                              (box ? BOX_FULL_PAUSE_MS : NO_BALLS_PAUSE_MS));
             if (fresh & URGENT_PROBLEMS)
             {
                 burst_start = now;
@@ -749,22 +875,40 @@ static void alerts_task(void *arg)
                                : repeat_ticks > 0 && now - last_buzz >= repeat_ticks;
             if ((fresh & URGENT_PROBLEMS) || due)
             {
-                pattern = box ? BUZZ_BOX_FULL : BUZZ_NO_BALLS;
+                pattern = urgent_pattern; // NULL when set to off on the page
                 last_buzz = now;
             }
         }
         if (!pattern && (fresh & PROBLEM_BIT(ALERT_BAG_FULL)))
         {
-            pattern = BUZZ_BAG_FULL;
+            pattern = pat[BUZZ_FOR_BAG_FULL];
+        }
+        if (!pattern && pending_low_battery)
+        {
+            pattern = pat[BUZZ_FOR_LOW_BATTERY];
+        }
+        pending_low_battery = false;
+        // connected: two short taps by default, also with problem buzzing off.
+        // Waits a round when another pattern plays now.
+        const uint16_t *connect_pattern = NULL;
+        if (pending_connect && !(pattern && pattern_on))
+        {
+            connect_pattern = pat[BUZZ_FOR_CONNECT];
+            pending_connect = false;
         }
         xSemaphoreGive(lock);
 
         // Screen sleep: on after a new alert, a disconnect, BOOT, a Plus+ that
-        // moved (alerts_wake) or at boot; stays on while anything is
-        // unacknowledged; off after the timeout (0 = never off).
-        if (woke || alert_open)
+        // moved (at most every 5 min) or at boot; off after the timeout
+        // (0 = never off). An unacknowledged alert keeps it on for at least
+        // 2 min after it appeared, not forever: in a bag it only got hot. The
+        // buzz keeps reminding, and BOOT shows it again.
+        if (woke)
             last_activity = now;
-        bool want_on = screen_ticks == 0 || now - last_activity < screen_ticks;
+        TickType_t hold = screen_ticks;
+        if (alert_open && hold < pdMS_TO_TICKS(120000))
+            hold = pdMS_TO_TICKS(120000);
+        bool want_on = screen_ticks == 0 || now - last_activity < hold;
         bool turned_on = false;
         if (want_on != screen_on)
         {
@@ -778,13 +922,23 @@ static void alerts_task(void *arg)
             draw_screen(copy, now);
             last_screen = now;
         }
-        if (pattern && pattern_on)
+        int try_pattern = pending_try;
+        pending_try = -1;
+        if (try_pattern > 0 && try_pattern < BUZZ_PATTERNS)
+        {
+            buzz(PATTERNS[try_pattern]);
+        }
+        else if (pattern && pattern_on)
         {
             buzz(pattern);
         }
-        else if (caught && catch_buzz)
+        else if (connect_pattern)
         {
-            buzz(BUZZ_CATCH);
+            buzz(connect_pattern);
+        }
+        else if (caught && catch_buzz && pat[BUZZ_FOR_CATCH])
+        {
+            buzz(pat[BUZZ_FOR_CATCH]);
         }
         daily_stats_tick();
         vTaskDelay(TASK_PERIOD);
@@ -797,6 +951,7 @@ void alerts_init()
         return;
     lock = xSemaphoreCreateMutex();
     memset(accounts, 0, sizeof(accounts));
+    event_log_init();
     daily_stats_init();
 
     if (BOARD_GPIO_VIBRATION >= 0)

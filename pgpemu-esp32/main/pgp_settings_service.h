@@ -67,4 +67,10 @@ bool pgp_settings_handle_attr_tab(esp_ble_gatts_cb_param_t *param);
 bool pgp_settings_handle_read(esp_gatt_if_t gatts_if, esp_ble_gatts_cb_param_t *param);
 bool pgp_settings_handle_write(esp_gatt_if_t gatts_if, esp_ble_gatts_cb_param_t *param);
 
+// v12: problem / battery / disconnect events as a notifying characteristic
+// (5c3a000b), e.g. for Automate's "Bluetooth GATT read" with "When changed"
+void pgp_settings_alert_event(const char *text);
+// a link closed: forget its notification subscription
+void pgp_settings_link_closed(uint16_t conn_id);
+
 #endif /* PGP_SETTINGS_SERVICE_H */

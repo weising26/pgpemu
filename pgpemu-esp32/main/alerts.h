@@ -48,6 +48,10 @@ void alerts_local_connection(int account, bool connected);
 void alerts_set_phone_name(int account, const char *name);
 // a Plus+ turned its alert link off (A1 OFF): hide its row, no alerts
 void alerts_remote_off(int account);
+// battery voltage reported by a Plus+ board (A1 BAT <mV>); 0 = no battery
+void alerts_remote_battery(int account, uint16_t mv);
+#define ALERT_BATTERY_LOW_MV 3450  // warn below this
+#define ALERT_BATTERY_OK_MV 3600   // and clear above this
 // heartbeat from a Plus+ board: game = connected to Pokemon GO
 void alerts_remote_heartbeat(int account, bool game);
 
@@ -55,15 +59,22 @@ void alerts_remote_heartbeat(int account, bool game);
 void alerts_ack_all();
 // turn the screen on (it sleeps after the "screen stays on" time); true if it was off
 bool alerts_wake();
+// a Plus+ moved: wakes the screen only if that board had been still for
+// 2 min (picked up), and only with "movement wakes the screen" on. Moving all
+// the time (in a bag, walking) never wakes it.
+void alerts_wake_motion(int account);
 bool alerts_has_unacked();
 
 // toggle simulated problems on both Plus+ rows, to test screen and motor
 void alerts_test_toggle();
 // make Plus+ 1 drop out of the game once, to test the disconnect alert
 void alerts_test_disconnect();
-// play each buzz once (storage full, out of balls, item bag full, catch,
-// disconnected); blocks ~19 s
+// play each alert's chosen buzz once (storage full, out of balls, item bag
+// full, low battery, catch, disconnected, connected); blocks ~25 s
 void alerts_buzz_demo();
+// settings page "try": play buzz pattern 1..BUZZ_PATTERNS-1 once, from the
+// alert task (returns at once)
+void alerts_try_buzz(int pattern);
 
 // one line per visible account: "index,name,state,problems,acked,age_s,disc\n"
 // state: 1 ok (in game), 2 Plus+ not in game since boot, 3 Plus+ not heard

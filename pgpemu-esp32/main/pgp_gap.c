@@ -7,6 +7,7 @@
 
 #include "log_tags.h"
 #include "pgp_handshake_multi.h"
+#include "pgp_gatts.h"
 #include "settings.h"
 
 uint8_t adv_config_done = 0;
@@ -131,6 +132,20 @@ void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *par
         {
             advertising = false;
             ESP_LOGI(BT_GAP_TAG, "advertising stop successful");
+        }
+        break;
+    case ESP_GAP_BLE_AUTH_CMPL_EVT:
+        {
+            const uint8_t *a = param->ble_security.auth_cmpl.bd_addr;
+            ESP_LOGI(BT_GAP_TAG, "pairing/encryption with %02x:%02x:%02x:%02x:%02x:%02x: %s (reason 0x%x)",
+                     a[0], a[1], a[2], a[3], a[4], a[5],
+                     param->ble_security.auth_cmpl.success ? "ok" : "failed",
+                     param->ble_security.auth_cmpl.fail_reason);
+        }
+        // the link is encrypted: a paired phone listens for Service Changed now
+        if (param->ble_security.auth_cmpl.success)
+        {
+            pgp_gatts_service_changed_if_needed(param->ble_security.auth_cmpl.bd_addr);
         }
         break;
     case ESP_GAP_BLE_UPDATE_CONN_PARAMS_EVT:

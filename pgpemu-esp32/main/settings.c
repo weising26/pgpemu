@@ -11,6 +11,7 @@ Settings settings = {
     .autospin = true,
     .catch_new_only = false,
     .catch_skip_new = false,
+    .motion_wake = true,
     .powerbank_ping = false,
     .use_button = false,
     .use_led = false,
@@ -23,6 +24,7 @@ Settings settings = {
     .alert_disconnect_buzz = true,
     .alert_screen_timeout = 3, // 30 s
     .alert_names = {{0}},
+    .buzz_pattern = BUZZ_PATTERN_DEFAULTS,
 };
 
 void init_settings()

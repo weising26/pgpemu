@@ -2,6 +2,7 @@
 #include "esp_log.h"
 
 #include "alerts.h"
+#include "ha_link.h"
 #include "button_input.h"
 #include "config_secrets.h"
 #include "config_storage.h"
@@ -121,6 +122,9 @@ void app_main()
 
     // alert hub: Plus+ inputs, OLED, vibration (needs the settings mutex released)
     alerts_init();
+
+    // Home Assistant link (WiFi + MQTT), only if set up on the settings page
+    ha_link_init();
 
     // show green for 1 s
     show_rgb_event(false, true, false, 1000);
